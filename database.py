@@ -3,11 +3,43 @@ from datetime import datetime, timezone
 from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Text, LargeBinary
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-DB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), 'data'))
-os.makedirs(DB_DIR, exist_ok=True)
-DB_PATH = os.path.join(DB_DIR, 'crypto_cp.db')
+DEFAULT_DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), 'data'))
 
-engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
+
+def get_data_dir() -> str:
+    data_dir = os.path.abspath(os.getenv('DATA_DIR') or DEFAULT_DATA_DIR)
+    os.makedirs(data_dir, exist_ok=True)
+    return data_dir
+
+
+def get_encrypted_dir() -> str:
+    enc_dir = os.path.join(get_data_dir(), 'encrypted')
+    os.makedirs(enc_dir, exist_ok=True)
+    return enc_dir
+
+
+def get_qrcodes_dir() -> str:
+    qr_dir = os.path.join(get_data_dir(), 'qrcodes')
+    os.makedirs(qr_dir, exist_ok=True)
+    return qr_dir
+
+
+def _resolve_database_url() -> str:
+    db_url = os.getenv('DATABASE_URL', '').strip()
+    if db_url:
+        if db_url.startswith('postgres://'):
+            db_url = 'postgresql://' + db_url[len('postgres://'):]
+        return db_url
+    db_path = os.path.join(get_data_dir(), 'crypto_cp.db')
+    return f"sqlite:///{db_path}"
+
+
+DB_DIR = get_data_dir()
+DB_PATH = os.path.join(DB_DIR, 'crypto_cp.db')
+DATABASE_URL = _resolve_database_url()
+
+engine_kwargs = {"connect_args": {"check_same_thread": False}} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, **engine_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 

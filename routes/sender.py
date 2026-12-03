@@ -5,7 +5,7 @@ import pandas as pd
 import qrcode
 from flask import Blueprint, request, render_template, jsonify, send_file, current_app
 from werkzeug.utils import secure_filename
-from database import SessionLocal, Transfer, log_audit
+from database import SessionLocal, Transfer, log_audit, get_encrypted_dir, get_qrcodes_dir
 from crypto.aes import AESCipher
 from crypto.blowfish import BlowfishCipher
 from crypto.keywrap import KeyWrapper
@@ -107,15 +107,13 @@ def upload_and_encrypt():
         )
 
         # Save encrypted file
-        enc_dir = os.path.abspath(os.path.join(current_app.root_path, 'data', 'encrypted'))
-        os.makedirs(enc_dir, exist_ok=True)
+        enc_dir = get_encrypted_dir()
         enc_file_path = os.path.join(enc_dir, f"{transfer_id}.enc")
         with open(enc_file_path, 'wb') as f:
             f.write(encrypted_blob)
 
         # Generate QR code image
-        qr_dir = os.path.abspath(os.path.join(current_app.root_path, 'data', 'qrcodes'))
-        os.makedirs(qr_dir, exist_ok=True)
+        qr_dir = get_qrcodes_dir()
         qr_image_path = os.path.join(qr_dir, f"{transfer_id}.png")
 
         qr_img = qrcode.make(qr_payload)

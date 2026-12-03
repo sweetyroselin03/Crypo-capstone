@@ -2,10 +2,16 @@ services:
   - type: web
     name: crypo-capstone
     runtime: python
+    # Free tier uses an ephemeral disk. For persistent SQLite & uploaded .enc/QR files
+    # across redeploys, switch plan to 'starter' and uncomment the disk + DATA_DIR below.
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT
     healthCheckPath: /healthz
+    # disk:
+    #   name: crypo-data
+    #   mountPath: /var/data
+    #   sizeGB: 1
     envVars:
       - key: FLASK_ENV
         value: production
@@ -17,3 +23,5 @@ services:
         generateValue: true
       - key: BIOMETRIC_SECRET_KEY
         generateValue: true
+      # - key: DATA_DIR
+      #   value: /var/data

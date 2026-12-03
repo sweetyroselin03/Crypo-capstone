@@ -132,16 +132,18 @@ The repository includes `.python-version` (`3.11.9`), `Procfile`, `render.yaml`,
 | `FLASK_ENV` | Recommended | `production` |
 | `FLASK_DEBUG` | Recommended | `0` |
 | `SESSION_COOKIE_SECURE` | Recommended | `1` (Render serves HTTPS automatically) |
+| `DATA_DIR` | Optional (Persistence) | Path to mounted Render Persistent Disk (e.g., `/var/data`) for `crypto_cp.db`, `encrypted/`, and `qrcodes/` (defaults to `./data`). |
+| `DATABASE_URL` | Optional | SQLAlchemy connection string (defaults to `sqlite:///<DATA_DIR>/crypto_cp.db`). |
 
 ### Reading Logs & Troubleshooting
 - **Build Logs:** Open Render Dashboard -> service -> **Logs** (or the failed **Events** deploy entry) -> filter **Build**. If `mediapipe` pulls non-headless `opencv-contrib-python` and triggers `ImportError: libGL.so.1` at runtime on a minimal Linux image, set **Build Command** to:
   `pip install -r requirements.txt && pip uninstall -y opencv-contrib-python opencv-python && pip install --no-cache-dir opencv-python-headless==4.11.0.86`
 - **Runtime Logs:** Filter **Runtime** in Render Logs to confirm `[Boot]` startup and `GET /healthz 200` without `Worker (pid:...) was sent SIGKILL` (out-of-memory). Always keep `--workers 1 --threads 4` on the 512 MB free plan so MediaPipe does not duplicate across worker processes.
 
-### Render Free Tier Behavior
+### Persistent Storage vs. Render Free Tier
 - **HTTPS Ready:** Render provides TLS/HTTPS out of the box, enabling browser `getUserMedia` webcam eye-scanning without localhost exceptions.
-- **15-Minute Spin-Down:** Free web services sleep after 15 minutes of inactivity; the first request after sleep takes ~30–50s to cold-start.
-- **Ephemeral Filesystem:** SQLite (`data/crypto_cp.db`), `.enc` files (`data/encrypted/`), and QR PNGs (`data/qrcodes/`) reset whenever the service restarts or redeploys (`sample_contract.xlsx` and `data/` folders auto-initialize on boot).
+- **15-Minute Spin-Down (Free Tier):** Free web services sleep after 15 minutes of inactivity; the first request after sleep takes ~30–50s to cold-start.
+- **Persistence Across Redeploys:** Render's Free tier uses an ephemeral disk, so `crypto_cp.db`, `.enc` files, and QR PNGs reset on redeploy unless you attach a **Render Persistent Disk** (requires a paid `starter` instance, mounted at `/var/data` with `DATA_DIR=/var/data` in `render.yaml`) or point `DATABASE_URL` at managed PostgreSQL.
 
 ---
 

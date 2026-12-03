@@ -2,7 +2,7 @@ import os
 import secrets
 import warnings
 from flask import Flask, render_template, jsonify, request
-from database import init_db
+from database import init_db, get_encrypted_dir, get_qrcodes_dir
 from routes.sender import sender_bp
 from routes.receiver import receiver_bp
 from routes.results import results_bp
@@ -32,9 +32,10 @@ def _resolve_secret_key() -> str:
 
 
 def _ensure_runtime_dirs(base_dir: str) -> None:
+    get_encrypted_dir()
+    get_qrcodes_dir()
     data_dir = os.path.join(base_dir, 'data')
-    os.makedirs(os.path.join(data_dir, 'encrypted'), exist_ok=True)
-    os.makedirs(os.path.join(data_dir, 'qrcodes'), exist_ok=True)
+    os.makedirs(data_dir, exist_ok=True)
     sample_path = os.path.join(data_dir, 'sample_contract.xlsx')
     if not os.path.exists(sample_path):
         import openpyxl

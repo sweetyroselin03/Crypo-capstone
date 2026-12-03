@@ -369,6 +369,21 @@ class TestRoutesAndSecurityExtended(unittest.TestCase):
             derived = BiometricFeatureExtractor._get_encryption_key()
             self.assertEqual(len(derived), 32)
 
+        # Persistent DATA_DIR override resolves DB, encrypted/, and qrcodes/ inside mount path
+        import tempfile
+        import shutil
+        from database import get_data_dir, get_encrypted_dir, get_qrcodes_dir
+        tmp_data = tempfile.mkdtemp(prefix='crypo_data_dir_')
+        try:
+            with patch.dict('os.environ', {'DATA_DIR': tmp_data}, clear=False):
+                self.assertEqual(get_data_dir(), os.path.abspath(tmp_data))
+                self.assertEqual(get_encrypted_dir(), os.path.join(os.path.abspath(tmp_data), 'encrypted'))
+                self.assertEqual(get_qrcodes_dir(), os.path.join(os.path.abspath(tmp_data), 'qrcodes'))
+                self.assertTrue(os.path.isdir(get_encrypted_dir()))
+                self.assertTrue(os.path.isdir(get_qrcodes_dir()))
+        finally:
+            shutil.rmtree(tmp_data, ignore_errors=True)
+
 
 if __name__ == '__main__':
     unittest.main()
