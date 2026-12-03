@@ -307,7 +307,9 @@ def eye_train_frame():
 
     try:
         img_bgr = decode_base64_image(frame_b64)
-    except Exception as e:
+        if img_bgr is None:
+            raise ValueError("Empty decoded image")
+    except Exception:
         return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
 
     try:
@@ -320,6 +322,9 @@ def eye_train_frame():
         }), 422
     except Exception as e:
         return jsonify({"success": False, "error": f"Detection error: {str(e)}"}), 500
+    finally:
+        img_bgr = None
+        del img_bgr
 
     embedding = BiometricFeatureExtractor.extract_embedding(detection["left_eye"], detection["right_eye"])
 
@@ -431,6 +436,9 @@ def eye_verify_frame():
         }), 422
     except Exception as e:
         return jsonify({"success": False, "error": f"Eye detection error: {str(e)}"}), 500
+    finally:
+        img_bgr = None
+        del img_bgr
 
     # Liveness check
     session_key = session.sid if hasattr(session, 'sid') else transfer_id

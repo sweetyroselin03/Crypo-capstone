@@ -342,6 +342,33 @@ class TestRoutesAndSecurityExtended(unittest.TestCase):
         # 3. Mismatched transfer download rejected with 403
         self.assertEqual(self.client.get(f"/download/decrypted-excel/{up2['transfer_id']}").status_code, 403)
 
+    def test_healthz_and_production_secret_guards(self):
+        from routes.receiver import eye_detector
+        from app import _resolve_secret_key
+        from unittest.mock import patch
+
+        was_initialized = eye_detector._mediapipe_initialized
+        res = self.client.get('/healthz')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json(), {"status": "ok"})
+        self.assertEqual(eye_detector._mediapipe_initialized, was_initialized)
+
+        # Production mode requires explicit SECRET_KEY and BIOMETRIC_SECRET_KEY
+        with patch.dict('os.environ', {'RENDER': 'true', 'FLASK_ENV': '', 'SECRET_KEY': ''}, clear=False):
+            with self.assertRaises(RuntimeError):
+                _resolve_secret_key()
+
+        with patch.dict('os.environ', {'FLASK_ENV': 'production', 'RENDER': '', 'SECRET_KEY': 'prod-secret'}, clear=False):
+            self.assertEqual(_resolve_secret_key(), 'prod-secret')
+
+        with patch.dict('os.environ', {'RENDER': 'true', 'BIOMETRIC_SECRET_KEY': ''}, clear=False):
+            with self.assertRaises(RuntimeError):
+                BiometricFeatureExtractor._get_encryption_key()
+
+        with patch.dict('os.environ', {'FLASK_ENV': 'production', 'BIOMETRIC_SECRET_KEY': 'bio-prod-secret'}, clear=False):
+            derived = BiometricFeatureExtractor._get_encryption_key()
+            self.assertEqual(len(derived), 32)
+
 
 if __name__ == '__main__':
     unittest.main()

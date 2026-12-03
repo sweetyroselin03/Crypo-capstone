@@ -111,6 +111,40 @@ python run_all_tests.py
 
 ---
 
-## 6. Screenshots
+## 6. Deploy on Render
+
+The repository includes `.python-version` (`3.11.9`), `Procfile`, `render.yaml`, and a lightweight `/healthz` endpoint preconfigured for Render's Free Web Service tier (512 MB RAM).
+
+### Service Settings (Render Dashboard -> Settings)
+- **Root Directory:** *(leave blank — repo root contains `app.py` and `requirements.txt`)*
+- **Runtime / Environment:** `Python 3` (`.python-version` pins `3.11.9`)
+- **Build Command:** `pip install -r requirements.txt`
+- **Start Command:** `gunicorn app:app --workers 1 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT`
+- **Health Check Path:** `/healthz`
+
+> **Important if upgrading an older Render service:** Clear any stale **Root Directory** (such as `backend`) and verify **Start Command** points to `app:app` rather than `wsgi:app`.
+
+### Environment Variables (Render Dashboard -> Environment)
+| Variable | Required | Value / Notes |
+| :--- | :--- | :--- |
+| `SECRET_KEY` | Yes | Random 32+ char hex secret (sessions & CSRF signing). App refuses to boot in production without it. |
+| `BIOMETRIC_SECRET_KEY` | Yes | Random 32+ char hex secret (AES-256-GCM biometric template key derivation). App refuses to boot in production without it. |
+| `FLASK_ENV` | Recommended | `production` |
+| `FLASK_DEBUG` | Recommended | `0` |
+| `SESSION_COOKIE_SECURE` | Recommended | `1` (Render serves HTTPS automatically) |
+
+### Reading Logs & Troubleshooting
+- **Build Logs:** Open Render Dashboard -> service -> **Logs** (or the failed **Events** deploy entry) -> filter **Build**. If `mediapipe` pulls non-headless `opencv-contrib-python` and triggers `ImportError: libGL.so.1` at runtime on a minimal Linux image, set **Build Command** to:
+  `pip install -r requirements.txt && pip uninstall -y opencv-contrib-python opencv-python && pip install --no-cache-dir opencv-python-headless==4.11.0.86`
+- **Runtime Logs:** Filter **Runtime** in Render Logs to confirm `[Boot]` startup and `GET /healthz 200` without `Worker (pid:...) was sent SIGKILL` (out-of-memory). Always keep `--workers 1 --threads 4` on the 512 MB free plan so MediaPipe does not duplicate across worker processes.
+
+### Render Free Tier Behavior
+- **HTTPS Ready:** Render provides TLS/HTTPS out of the box, enabling browser `getUserMedia` webcam eye-scanning without localhost exceptions.
+- **15-Minute Spin-Down:** Free web services sleep after 15 minutes of inactivity; the first request after sleep takes ~30–50s to cold-start.
+- **Ephemeral Filesystem:** SQLite (`data/crypto_cp.db`), `.enc` files (`data/encrypted/`), and QR PNGs (`data/qrcodes/`) reset whenever the service restarts or redeploys (`sample_contract.xlsx` and `data/` folders auto-initialize on boot).
+
+---
+
+## 7. Screenshots
 
 Light and dark theme screenshots across desktop (`1280px`) and mobile (`375px`) viewports are saved in `docs/screenshots/`.

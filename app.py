@@ -1,21 +1,63 @@
 import os
 import secrets
+import warnings
 from flask import Flask, render_template, jsonify, request
 from database import init_db
 from routes.sender import sender_bp
 from routes.receiver import receiver_bp
 from routes.results import results_bp
 
+
+def _is_production() -> bool:
+    return (
+        os.getenv('RENDER', '').lower() == 'true'
+        or os.getenv('FLASK_ENV', '').lower() == 'production'
+    )
+
+
+def _resolve_secret_key() -> str:
+    secret_key = os.getenv('SECRET_KEY')
+    if secret_key:
+        return secret_key
+    if _is_production():
+        raise RuntimeError(
+            "SECRET_KEY environment variable is required in production."
+        )
+    warnings.warn(
+        "SECRET_KEY is not set; using an ephemeral random key for local development.",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    return secrets.token_hex(32)
+
+
+def _ensure_runtime_dirs(base_dir: str) -> None:
+    data_dir = os.path.join(base_dir, 'data')
+    os.makedirs(os.path.join(data_dir, 'encrypted'), exist_ok=True)
+    os.makedirs(os.path.join(data_dir, 'qrcodes'), exist_ok=True)
+    sample_path = os.path.join(data_dir, 'sample_contract.xlsx')
+    if not os.path.exists(sample_path):
+        import openpyxl
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = 'Contracts'
+        ws.append(['Contract_ID', 'Client_Name', 'Amount_USD', 'Classification', 'Status'])
+        ws.append(['CTR-2026-001', 'Northwind Aerospace', 145000, 'Confidential', 'Active'])
+        ws.append(['CTR-2026-002', 'Helios Energy Grid', 289500, 'Restricted', 'Pending Review'])
+        wb.save(sample_path)
+
+
 app = Flask(__name__)
 
 # Security configuration
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY') or secrets.token_hex(32)
+app.config['SECRET_KEY'] = _resolve_secret_key()
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16 MB max upload
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['SESSION_COOKIE_SECURE'] = os.getenv('SESSION_COOKIE_SECURE', '0') == '1'
 
-# Initialize Database
+# Initialize storage directories and Database
+_ensure_runtime_dirs(app.root_path)
 init_db()
 
 # Register Blueprints
@@ -34,6 +76,11 @@ def _wants_json_response() -> bool:
 @app.route('/')
 def index():
     return render_template('index.html')
+
+
+@app.route('/healthz', methods=['GET'])
+def healthz():
+    return jsonify({"status": "ok"}), 200
 
 
 @app.errorhandler(403)

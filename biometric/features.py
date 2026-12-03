@@ -1,5 +1,6 @@
 import os
 import json
+import warnings
 import numpy as np
 import cv2
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -145,7 +146,22 @@ class BiometricFeatureExtractor:
 
     @classmethod
     def _get_encryption_key(cls) -> bytes:
-        secret = os.getenv("BIOMETRIC_SECRET_KEY", cls.DEFAULT_SECRET_KEY)
+        is_prod = (
+            os.getenv("RENDER", "").lower() == "true"
+            or os.getenv("FLASK_ENV", "").lower() == "production"
+        )
+        secret = os.getenv("BIOMETRIC_SECRET_KEY")
+        if not secret:
+            if is_prod:
+                raise RuntimeError(
+                    "BIOMETRIC_SECRET_KEY environment variable is required in production."
+                )
+            warnings.warn(
+                "BIOMETRIC_SECRET_KEY is not set; using development fallback key.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            secret = cls.DEFAULT_SECRET_KEY
         kdf = PBKDF2HMAC(
             algorithm=hashes.SHA256(),
             length=32,

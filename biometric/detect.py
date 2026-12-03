@@ -94,8 +94,16 @@ class EyeDetector:
         Detects face and eyes, returns normalized left and right eye crops, EAR, and metadata.
         """
         self.check_quality(image_bgr)
-        self._init_mediapipe()
         h, w = image_bgr.shape[:2]
+        if w > 480:
+            scale = 480.0 / w
+            image_bgr = cv2.resize(
+                image_bgr,
+                (480, max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+            h, w = image_bgr.shape[:2]
+        self._init_mediapipe()
 
         # 1. Try MediaPipe Task detector
         if self._mediapipe_detector:
