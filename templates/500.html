@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+
+{% block title %}500 Server Error | Crypto-CP{% endblock %}
+
+{% block content %}
+<section class="card error-card" aria-labelledby="err500Title">
+    <div class="error-code">500</div>
+    <h1 id="err500Title">Internal Server Error</h1>
+    <p class="text-muted" style="margin: 1rem 0 1.5rem;">
+        An unexpected server condition occurred while processing your request. No secret keys or sensitive payloads were exposed.
+    </p>
+    <div class="cta-actions">
+        <a href="/" class="btn btn-primary">Return Home</a>
+    </div>
+</section>
+{% endblock %}

@@ -1,208 +1,116 @@
 # QR Code-Based Secure Key Exchange for Encrypted File Sharing Using AES over Blowfish with Biometric Eye-Scan Authentication
 
-### Course: CSA5106 - Cryptography and Network Security for Web Security
-### Capstone Project Team:
-- **Y. Pooja Sri**
-- **A. Sweety Roselin**
-- **Sai Theertha**
+An enterprise-style, multi-factor zero-trust cryptographic file exchange web application built with Flask, SQLAlchemy, cryptography/PyCryptodome, and OpenCV/MediaPipe biometrics.
+
+1. **Password-Derived Key Wrapping (PBKDF2-HMAC-SHA256 + AES-256-GCM)** prevents raw cryptographic key leakage in QR codes.
+2. **Dual Symmetric Ciphers (AES-128-CBC & Blowfish-CBC)** with PKCS7 padding and Encrypt-then-MAC **HMAC-SHA256** integrity verification.
+3. **Biometric Periocular/Eye-Scan Module** powered by facial/eye landmark localization, CLAHE normalization, spatial LBP histograms, and concentric annular ring statistics.
+4. **Active Blink Liveness Verification** using Eye Aspect Ratio (EAR) drop and recovery to thwart static photograph replays.
+5. **Server-Enforced 6-Step Receiver State Machine** strictly blocking out-of-order requests with HTTP 403.
+6. **Rate Limiting & Lockout Engine** (5 password failures or 3 eye mismatches lock the transfer for 15 minutes).
+7. **Immutable Sanitized Audit Logging** tracking all security events with zero secrets recorded.
+8. **Accessible Light, Dark & System Themes** with WCAG AA+ contrast, inline SVG iconography, and theme-aware Chart.js visualizations.
+
+> **Webcam Biometric Scope:** Standard RGB webcams provide **periocular / eye-region recognition** under ambient visible-spectrum illumination. Medical-grade or forensic iris recognition (e.g., ISO/IEC 19794-6) requires dedicated Near-Infrared (NIR 700–900 nm) illumination and high-magnification IR optics.
 
 ---
 
-## 1. Project Overview
-
-This capstone application implements an end-to-end, multi-factor cryptographic exchange platform that allows a sender to securely encrypt an Excel file (`.xlsx`) and share it with a receiver. The receiver must pass a strict, server-enforced three-factor authentication workflow before the original file can be decrypted and viewed:
-
-1. **Ownership:** Scanning the password-protected QR code package containing the wrapped cryptographic material.
-2. **Knowledge:** Entering the transfer password used to derive the 256-bit wrapping key via **PBKDF2-HMAC-SHA256 (200,000 iterations)** with **AES-256-GCM** authenticated unwrapping.
-3. **Inherence:** Completing live webcam **biometric eye-region authentication** with **Eye Aspect Ratio (EAR) blink liveness analysis** and **512-dimensional Local Binary Pattern (LBP)** cosine similarity matching.
-
----
-
-## 2. Key Features
-
-- **Excel Workbook Ingestion:** Upload `.xlsx` files, validate format and size, and automatically convert workbook sheets to CSV bytes.
-- **Dual Symmetric Ciphers:** Support for both **AES-128-CBC** (hardware-accelerated, NIST standard) and **Blowfish-CBC** (16-round Feistel cipher).
-- **HMAC-SHA256 Integrity Tag:** An independent 256-bit HMAC key computes an authentication tag across the canonical payload; constant-time comparison prevents tampering and timing attacks.
-- **PBKDF2 Key Wrapping:** Keys, IVs, and HMAC secrets are protected inside the QR code using PBKDF2 (200k iterations) and AES-256-GCM.
-- **Strict Server-Enforced State Machine:** State order `QR_OK` &rarr; `PASSWORD_OK` &rarr; `KEY_SHOWN` &rarr; `EYE_ENROLLED` &rarr; `EYE_VERIFIED` &rarr; `DATA_VIEW`. Skipping steps returns `HTTP 403 Forbidden`.
-- **Brute-Force & Lockout Defense:** 5 consecutive incorrect passwords or 3 failed eye verifications trigger an automatic **15-minute backend lockout**.
-- **Temporary 30-Second Key Reveal:** Masked cipher parameters are temporarily revealed for 30 seconds before auto-advancing to eye enrollment.
-- **Biometric Eye-Scan & Blink Liveness:** Webcam capture of 15 frames, OpenCV ROI cropping, CLAHE normalization, and EAR blink detection (closure < 0.17, reopening > 0.22) to block static photos.
-- **Real-Time AES vs Blowfish Benchmark:** Monotonic high-resolution timer (`time.perf_counter()`) benchmarks execution time (ms) and throughput (KB/s) visualized with Recharts.
-- **Decrypted Data Viewer:** In-browser responsive data table with search, column sorting, and instant download of recovered CSV or reconstructed `.xlsx` Excel files.
-- **Sanitized Audit Trails:** Telemetry and security events are logged without exposing passwords, keys, IVs, or biometric templates.
-
----
-
-## 3. Technology Stack
-
-### Frontend
-- **Framework:** React 18, TypeScript, Vite
-- **Styling:** Tailwind CSS (Dark navy, cyan, and violet cybersecurity palette)
-- **Routing:** React Router v7
-- **HTTP Client:** Axios
-- **Visualization:** Recharts
-- **Icons:** Lucide React
-- **QR Decoding:** `jsQR` & `html5-qrcode`
-
-### Backend
-- **Framework:** Python 3.13 / 3.11, Flask, Flask-CORS
-- **Database:** SQLAlchemy ORM (SQLite for local development, PostgreSQL for production)
-- **Cryptography:** PyCryptodome & Python `cryptography`
-- **Biometrics & Image Processing:** OpenCV (`opencv-python-headless`), NumPy
-- **Spreadsheet Processing:** `openpyxl`
-- **WSGI Server:** Gunicorn
-
----
-
-## 4. Project Directory Structure
-
-```
-Crypto - CP/
-├── backend/
-│   ├── app/
-│   │   ├── __init__.py         # Flask app factory, CORS, security headers
-│   │   ├── config.py           # Database, storage, lockout configuration
-│   │   ├── models.py           # SQLAlchemy tables (transfers, sessions, audit_logs)
-│   │   ├── database.py         # SQLAlchemy instance
-│   │   ├── storage.py          # Storage backend abstraction (Local / S3)
-│   │   ├── crypto/
-│   │   │   ├── ciphers.py      # AES-128-CBC, Blowfish-CBC, HMAC-SHA256
-│   │   │   ├── keywrap.py      # PBKDF2 (200k iter) + AES-256-GCM wrapping
-│   │   │   ├── excel_handler.py# Excel to CSV conversion & Excel reconstruction
-│   │   │   └── benchmark.py    # Monotonic high-resolution timer benchmark
-│   │   ├── biometric/
-│   │   │   ├── detector.py     # OpenCV Haar Cascade eye detection & LBP extractor
-│   │   │   ├── liveness.py     # EAR blink detection sequence evaluator
-│   │   │   └── matcher.py      # Cosine similarity matching & template encryption
-│   │   ├── routes/
-│   │   │   ├── health.py       # Health checks and dashboard KPI stats
-│   │   │   ├── transfers.py    # Sender encryption, QR code & file download
-│   │   │   ├── receiver.py     # Password unwrap, state machine & file decrypt
-│   │   │   ├── biometrics.py   # Eye enrollment & live verification endpoints
-│   │   │   ├── benchmark.py    # Performance benchmark execution API
-│   │   │   └── audit.py        # Sanitized security audit logs
-│   │   └── utils/
-│   │       └── security.py     # Session validation & audit logger
-│   ├── tests/                  # Automated pytest suite (12 tests)
-│   ├── requirements.txt        # Python production dependencies
-│   ├── wsgi.py                 # WSGI entrypoint for Gunicorn
-│   ├── Procfile                # Render web service start command
-│   ├── render.yaml             # Render infrastructure-as-code blueprint
-│   └── .env.example            # Backend environment template
-├── frontend/
-│   ├── src/
-│   │   ├── api/client.ts       # Axios client with dynamic base URL
-│   │   ├── components/         # Sidebar, Navbar, CameraPreview, etc.
-│   │   ├── pages/              # Landing, Overview, Sender, Receiver, Performance, etc.
-│   │   ├── App.tsx             # Route definitions
-│   │   ├── main.tsx            # Entry point
-│   │   └── index.css           # Tailwind & glassmorphism styles
-│   ├── package.json            # Node dependencies
-│   ├── vite.config.ts          # Vite build configuration
-│   ├── tailwind.config.js      # Cybersecurity theme styling
-│   ├── vercel.json             # SPA routing rewrite rule
-│   └── .env.example            # Frontend environment template
-├── README.md                   # Full capstone documentation
-├── DEPLOYMENT.md               # Exact Vercel & Render step-by-step instructions
-├── SECURITY.md                 # Security architecture & academic disclaimers
-└── vercel.json                 # Root monorepo Vercel configuration
-```
-
----
-
-## 5. Local Development Setup
+## 1. How to Run Locally
 
 ### Prerequisites
-- Python 3.10+ (Tested on Python 3.13)
-- Node.js 18+ & npm
+- Python 3.10+ (verified on Python 3.13)
+- Modern web browser (Chrome, Edge, Firefox, or Safari) with webcam access (or QR image upload fallback)
 
-### Backend Setup
+### Fresh Environment Setup
 ```bash
-# 1. Navigate to backend directory
-cd backend
+# 1. Create and activate a virtual environment
+python -m venv .venv
+# Windows PowerShell:
+.\.venv\Scripts\Activate.ps1
+# macOS / Linux:
+# source .venv/bin/activate
 
-# 2. Install Python dependencies
+# 2. Install dependencies
 pip install -r requirements.txt
 
-# 3. Run automated tests
-python -m pytest tests -v
+# 3. Run the complete automated test suite
+python run_all_tests.py
 
-# 4. Start Flask development server
-python wsgi.py
-# Backend runs on http://localhost:5000
+# 4. Start the Flask application
+python app.py
 ```
 
-### Frontend Setup
+The application will be available at **`http://127.0.0.1:5000`**.
+
+### Optional Environment Variables
+- `SECRET_KEY`: Flask session signing secret (automatically generates a random 32-byte key per runtime if omitted).
+- `PORT`: Server listening port (defaults to `5000`).
+- `FLASK_DEBUG`: Set to `1` only for local debugging (defaults to `0`).
+- `SESSION_COOKIE_SECURE`: Set to `1` when serving behind HTTPS.
+- `BIOMETRIC_SECRET_KEY`: Secret used to derive the AES-256-GCM key that encrypts stored biometric templates at rest.
+
+---
+
+## 2. Theme Toggle (Light / Dark / System)
+
+The navigation bar includes an accessible three-state theme switcher (**Light**, **Dark**, **System**):
+- **First Visit:** Automatically follows your operating system color preference via `prefers-color-scheme`.
+- **Manual Override:** Selecting **Light**, **Dark**, or **System** updates all CSS design tokens immediately (`data-theme` on `<html>`), updates native controls (`color-scheme`), and re-themes the Chart.js graphs on `/comparison` live.
+- **Persistence & No Flash:** Your choice is stored in `localStorage` (`crypto-cp-theme`, wrapped safely in `try/catch`) and applied by an inline `<head>` script before the first paint so there is no flash of the wrong theme.
+- **Reduced Motion:** Theme transitions are disabled automatically when `prefers-reduced-motion: reduce` is active.
+
+---
+
+## 3. Strict 6-Step Receiver State Machine
+
+All receiver endpoints validate progression via `ReceiverStateMachine`:
+
+$$\text{INITIAL} \longrightarrow \text{QR\_OK} \longrightarrow \text{PASSWORD\_OK} \longrightarrow \text{KEY\_SHOWN} \longrightarrow \text{EYE\_ENROLLED} \longrightarrow \text{EYE\_VERIFIED} \longrightarrow \text{DATA\_VIEW}$$
+
+| Step | State | Action & Security Enforcement | Out-of-Order Behavior |
+| :--- | :--- | :--- | :--- |
+| **1. QR Scan** | `QR_OK` | Scans/uploads QR image or pastes wrapped token. Verifies transfer ID & token integrity. | Re-initializes session |
+| **2. Password** | `PASSWORD_OK` | Unwraps AES/Blowfish key via PBKDF2 + AES-256-GCM. 5 failures lock transfer for 15 min. | HTTP 403 Forbidden |
+| **3. Secret Key** | `KEY_SHOWN` | Displays masked key & IV in monospace with explicit Reveal button and 30s auto-hide countdown. | HTTP 403 Forbidden |
+| **4. Eye Enroll** | `EYE_ENROLLED` | Captures 15–20 quality webcam frames (rejects dark/blurry/no-face frames) and encrypts template at rest. | HTTP 403 Forbidden |
+| **5. Eye Verify** | `EYE_VERIFIED` | Requires active blink (EAR drop & recovery) + cosine similarity $\ge 0.90$. 3 failures lock for 15 min. | HTTP 403 Forbidden |
+| **6. View Data** | `DATA_VIEW` | Verifies HMAC-SHA256, decrypts in memory, renders data table, and serves decrypted `.xlsx` download. | HTTP 403 Forbidden |
+
+---
+
+## 4. End-to-End Demo Script
+
+### Part A: Sender Portal (`http://127.0.0.1:5000/sender`)
+1. Click **"Load Sample Contract (.xlsx)"** (loads `data/sample_contract.xlsx` and pre-fills `CapstoneSecret#2026`), or drag-and-drop any `.xlsx` workbook.
+2. Select **AES-128-CBC** (or **Blowfish-CBC** to compare).
+3. Review the password strength meter (or enter your own passphrase, min 6 chars) and toggle visibility if desired.
+4. Click **"Encrypt File & Generate Wrapped QR"**.
+5. Review the resulting Transfer ID, CSV size, encryption time (ms), throughput (KB/s), and generated QR code. Download the QR PNG or `.enc` file, then click **"Proceed to Receiver Flow"**.
+
+### Part B: Receiver Portal (`http://127.0.0.1:5000/receiver`)
+1. **Step 1 (QR Scan):** Click **"Submit Token"** (auto-populated from your sender session), upload the saved QR PNG, or scan via webcam.
+2. **Step 2 (Password):** Enter `CapstoneSecret#2026` and click **"Verify & Unwrap Key"**.
+3. **Step 3 (Secret Key):** Observe the masked monospace key/IV. Click **"Reveal Key"** to inspect the hex values and watch the 30-second auto-hide countdown, then click **"Proceed to Step 4: Eye Scan Enrollment"**.
+4. **Step 4 (Eye Enroll):** Grant webcam access and click **"Start Eye Scan Capture"**. Keep your eyes centered in the guides until 20 quality frames are captured and encrypted.
+5. **Step 5 (Eye Verify):** Click **"Start Live Eye Verification"**, look at the webcam, and **blink naturally** when prompted. Once liveness and cosine similarity ($\ge 90\%$) pass, the flow advances automatically.
+6. **Step 6 (View Data):** Inspect the decrypted spreadsheet in the scrollable table and click **"Download Decrypted Excel (.xlsx)"**.
+
+### Part C: Performance Comparison & Audit Logs
+- Visit **`/comparison`** and click **"Run Benchmark"** to measure real-time AES-128-CBC vs Blowfish-CBC latency and throughput across 10 KB–1,000 KB payloads, and toggle Light/Dark mode to watch the Chart.js graphs update live.
+- Visit **`/admin/audit-logs`** to search and filter sanitized security events (`SUCCESS`, `FAILURE`, `LOCKED`, `403 BLOCKED`).
+
+---
+
+## 5. Automated Testing
+
+Run the full suite (cryptography, state machine, biometrics, security, routes, and error pages):
+
 ```bash
-# 1. Open a new terminal in the frontend directory
-cd frontend
-
-# 2. Install npm dependencies
-npm install
-
-# 3. Start Vite development server
-npm run dev
-# Frontend runs on http://localhost:5173
+python run_all_tests.py
 ```
 
 ---
 
-## 6. REST API Endpoint Reference
+## 6. Screenshots
 
-| Method | Endpoint | Description | Auth Required |
-|---|---|---|---|
-| `GET` | `/api/health` | Service health status | Public |
-| `GET` | `/api/stats` | Dashboard KPI metrics and recent activity | Public |
-| `POST` | `/api/transfers` | Upload Excel, encrypt, and generate wrapped QR package | Public |
-| `GET` | `/api/transfers/<id>/status` | Public status of a transfer | Public |
-| `GET` | `/api/transfers/<id>/qr` | Download QR code PNG image | Public |
-| `GET` | `/api/transfers/<id>/download` | Download encrypted payload (`.enc`) | Public |
-| `POST` | `/api/transfers/<id>/scan` | Validate QR code and initialize receiver session (`QR_OK`) | Public |
-| `POST` | `/api/transfers/<id>/password` | Unwrap keys via PBKDF2 + AES-GCM (`PASSWORD_OK` / `KEY_SHOWN`) | Session Bearer |
-| `POST` | `/api/transfers/<id>/key-reveal` | Check 30-second key reveal status | Session Bearer |
-| `POST` | `/api/transfers/<id>/eye/enroll` | Enroll 15-frame webcam eye-region template (`EYE_ENROLLED`) | Session Bearer |
-| `POST` | `/api/transfers/<id>/eye/verify` | Verify EAR blink liveness & cosine match (`EYE_VERIFIED`) | Session Bearer |
-| `POST` | `/api/transfers/<id>/decrypt` | Verify HMAC-SHA256, decrypt CSV data (`DATA_VIEW`) | Session Bearer |
-| `POST` | `/api/transfers/<id>/download-csv` | Download recovered CSV | Session Bearer |
-| `POST` | `/api/transfers/<id>/download-excel` | Download reconstructed `.xlsx` Excel workbook | Session Bearer |
-| `POST` | `/api/benchmark` | Execute live AES vs Blowfish benchmark | Public |
-| `GET` | `/api/benchmark/history` | Historical benchmark results | Public |
-| `GET` | `/api/audit-logs` | Sanitized immutable security activity logs | Public |
-
----
-
-## 7. Automated Testing Results
-
-The test suite covers cryptographic round-trips, tampering rejection, password lockouts, biometric similarity, blink liveness, and workflow transitions:
-
-```bash
-backend/tests/test_biometrics.py::test_cosine_similarity PASSED          [  8%]
-backend/tests/test_biometrics.py::test_enrollment_template_aggregation PASSED [ 16%]
-backend/tests/test_biometrics.py::test_blink_liveness_detection PASSED   [ 25%]
-backend/tests/test_crypto.py::test_aes_encryption_decryption_roundtrip PASSED [ 33%]
-backend/tests/test_crypto.py::test_blowfish_encryption_decryption_roundtrip PASSED [ 41%]
-backend/tests/test_crypto.py::test_key_and_iv_uniqueness PASSED          [ 50%]
-backend/tests/test_crypto.py::test_hmac_tampering_rejection PASSED       [ 58%]
-backend/tests/test_crypto.py::test_key_wrapping_and_unwrapping PASSED    [ 66%]
-backend/tests/test_crypto.py::test_wrong_password_unwrapping_rejection PASSED [ 75%]
-backend/tests/test_excel.py::test_excel_to_csv_and_back PASSED           [ 83%]
-backend/tests/test_state_machine.py::test_full_workflow_and_state_machine PASSED [ 91%]
-backend/tests/test_state_machine.py::test_password_lockout PASSED        [100%]
-
-============================= 12 passed in 6.05s ==============================
-```
-
----
-
-## 8. Deployment Overview
-
-- **Frontend on Vercel:** Point Vercel to the `frontend/` directory, set `VITE_API_BASE_URL` to your Render URL, and build with `npm run build`.
-- **Backend on Render:** Connect your repository to Render Web Services, set Root Directory to `backend/`, and deploy using `gunicorn wsgi:app`.
-- **Detailed Step-by-Step Instructions:** See [DEPLOYMENT.md](file:///c:/Users/trasr/Downloads/Crypto%20-%20CP/DEPLOYMENT.md) for screenshots, variable configurations, and production checklist.
-
----
-
-## 9. Academic Disclaimer
-
-This project was built for course **CSA5106 - Cryptography and Network Security for Web Security**. Standard consumer webcams lack near-infrared (NIR) sensors and specialized optical hardware, and therefore cannot provide medical-grade iris recognition. The webcam-based periocular analysis and blink liveness detection are implemented as educational cybersecurity demonstration models.
+Light and dark theme screenshots across desktop (`1280px`) and mobile (`375px`) viewports are saved in `docs/screenshots/`.

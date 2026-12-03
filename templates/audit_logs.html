@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+
+{% block title %}Audit Logs | Security Monitoring{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div class="header-icon" aria-hidden="true">
+        <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+    </div>
+    <div>
+        <h1>Security Audit Logs</h1>
+        <p>Immutable audit trail tracking state transitions, authentication attempts, lockouts, and biometric checks. Passwords, keys, IVs, and eye images are never logged.</p>
+    </div>
+</div>
+
+<section class="card" aria-labelledby="auditHeading">
+    <div class="card-header">
+        <h2 id="auditHeading">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>Real-Time Audit Trail</span>
+        </h2>
+        <span class="badge badge-primary" id="auditCountBadge">Showing {{ logs|length }} of {{ logs|length }} entries</span>
+    </div>
+
+    <div class="panel-body">
+        <div class="table-toolbar">
+            <div style="flex: 1; min-width: 220px;">
+                <label for="auditSearchInput" class="sr-only">Search audit logs</label>
+                <input type="search" id="auditSearchInput" class="form-control search-input" placeholder="Search transfer ID, step, details, or IP...">
+            </div>
+
+            <div class="theme-switcher" role="group" aria-label="Filter logs by status">
+                <button type="button" class="theme-btn" data-status-filter="ALL" aria-pressed="true">All</button>
+                <button type="button" class="theme-btn" data-status-filter="SUCCESS" aria-pressed="false">Success</button>
+                <button type="button" class="theme-btn" data-status-filter="FAILURE" aria-pressed="false">Failure</button>
+                <button type="button" class="theme-btn" data-status-filter="LOCKED" aria-pressed="false">Locked</button>
+                <button type="button" class="theme-btn" data-status-filter="OUT_OF_ORDER" aria-pressed="false">403 Blocked</button>
+            </div>
+        </div>
+
+        <div class="table-container" tabindex="0" role="region" aria-label="Security audit logs table">
+            <table class="data-table" id="auditLogsTable">
+                <thead>
+                    <tr>
+                        <th>Timestamp</th>
+                        <th>Transfer ID</th>
+                        <th>Lifecycle Step</th>
+                        <th>Outcome Status</th>
+                        <th>Sanitized Audit Details</th>
+                        <th>Client IP</th>
+                    </tr>
+                </thead>
+                <tbody id="auditLogsBody">
+                    {% if logs %}
+                        {% for l in logs %}
+                        <tr data-status="{{ l.status }}" data-search="{{ (l.transfer_id or '')|lower }} {{ l.step|lower }} {{ l.status|lower }} {{ l.details|lower }} {{ l.ip_address|lower }}">
+                            <td class="mono"><small>{{ l.timestamp.strftime('%Y-%m-%d %H:%M:%S') }}</small></td>
+                            <td><code>{{ l.transfer_id or '-' }}</code></td>
+                            <td><strong>{{ l.step }}</strong></td>
+                            <td>
+                                {% if l.status == 'SUCCESS' %}
+                                    <span class="badge badge-success">
+                                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                                        <span>SUCCESS</span>
+                                    </span>
+                                {% elif l.status == 'LOCKED' %}
+                                    <span class="badge badge-danger">
+                                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                                        <span>LOCKED</span>
+                                    </span>
+                                {% elif l.status == 'OUT_OF_ORDER' %}
+                                    <span class="badge badge-danger">
+                                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+                                        <span>403 BLOCKED</span>
+                                    </span>
+                                {% else %}
+                                    <span class="badge badge-warning">
+                                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                                        <span>FAILURE</span>
+                                    </span>
+                                {% endif %}
+                            </td>
+                            <td>{{ l.details }}</td>
+                            <td><code>{{ l.ip_address }}</code></td>
+                        </tr>
+                        {% endfor %}
+                    {% else %}
+                        <tr id="emptyAuditRow">
+                            <td colspan="6" class="text-center text-muted">No audit entries found. System activity will be logged here.</td>
+                        </tr>
+                    {% endif %}
+                    <tr id="noFilterMatchRow" style="display: none;">
+                        <td colspan="6" class="text-center text-muted">No audit log entries match your current filter.</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/audit_logs.js') }}"></script>
+{% endblock %}

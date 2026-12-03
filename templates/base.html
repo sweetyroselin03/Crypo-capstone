@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}CryptoKey Exchange | Secure QR & Biometric File Sharing{% endblock %}</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230f4c81' stroke-width='2'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3C/svg%3E">
+    <script>
+        (function () {
+            var mode = 'system';
+            try {
+                var saved = localStorage.getItem('crypto-cp-theme');
+                if (saved === 'light' || saved === 'dark' || saved === 'system') mode = saved;
+            } catch (e) {}
+            var effective = mode;
+            if (mode === 'system') {
+                effective = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+            }
+            document.documentElement.setAttribute('data-theme', effective);
+            document.documentElement.setAttribute('data-theme-mode', mode);
+        })();
+    </script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    {% block head %}{% endblock %}
+</head>
+<body>
+    <a href="#mainContent" class="skip-link">Skip to main content</a>
+
+    <header class="navbar">
+        <div class="nav-container">
+            <a href="/" class="brand-logo">
+                <span class="brand-mark" aria-hidden="true">
+                    <svg class="icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                </span>
+                <span>
+                    <span class="brand-title">CRYPTO-CP</span>
+                    <span class="brand-sub">QR Key Exchange &amp; Eye-Scan Auth</span>
+                </span>
+            </a>
+
+            <div class="nav-actions">
+                <div class="theme-switcher" role="group" aria-label="Color theme">
+                    <button type="button" class="theme-btn" data-theme-option="light" aria-label="Use light theme" aria-pressed="false" title="Light theme">
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+                        <span class="theme-btn-label">Light</span>
+                    </button>
+                    <button type="button" class="theme-btn" data-theme-option="dark" aria-label="Use dark theme" aria-pressed="false" title="Dark theme">
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                        <span class="theme-btn-label">Dark</span>
+                    </button>
+                    <button type="button" class="theme-btn" data-theme-option="system" aria-label="Follow system theme" aria-pressed="false" title="System theme">
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>
+                        <span class="theme-btn-label">System</span>
+                    </button>
+                </div>
+
+                <button type="button" class="nav-toggle" id="navToggleBtn" aria-expanded="false" aria-controls="mainNavLinks" aria-label="Toggle navigation menu">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+                </button>
+            </div>
+
+            <nav class="nav-links" id="mainNavLinks" aria-label="Primary navigation">
+                <a href="/" class="nav-item {% if request.path == '/' %}active{% endif %}">
+                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+                    <span>Home</span>
+                </a>
+                <a href="/sender" class="nav-item {% if request.path == '/sender' %}active{% endif %}">
+                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                    <span>Sender</span>
+                </a>
+                <a href="/receiver" class="nav-item {% if request.path == '/receiver' %}active{% endif %}">
+                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    <span>Receiver</span>
+                </a>
+                <a href="/comparison" class="nav-item {% if request.path == '/comparison' %}active{% endif %}">
+                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+                    <span>Comparison</span>
+                </a>
+                <a href="/admin/audit-logs" class="nav-item {% if request.path == '/admin/audit-logs' %}active{% endif %}">
+                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                    <span>Audit Logs</span>
+                </a>
+            </nav>
+        </div>
+    </header>
+
+    <main id="mainContent" class="main-wrapper" tabindex="-1">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                <div role="status" aria-live="polite">
+                    {% for category, message in messages %}
+                        <div class="alert-box alert-{{ category if category in ['success', 'warning', 'danger', 'info'] else 'info' }}">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                            <span>{{ message }}</span>
+                        </div>
+                    {% endfor %}
+                </div>
+            {% endif %}
+        {% endwith %}
+
+        {% block content %}{% endblock %}
+    </main>
+
+    <div id="globalToastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+    <footer class="footer">
+        <div class="footer-container">
+            <p><strong>CSA5106 Cryptography Capstone:</strong> QR Code-Based Secure Key Exchange for Encrypted File Sharing Using AES over Blowfish</p>
+            <p class="footer-note">Biometric layer uses webcam periocular landmarks, LBP embeddings, and EAR blink liveness (not medical-grade NIR iris scanning). Templates encrypted at rest via AES-256-GCM.</p>
+        </div>
+    </footer>
+
+    <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
+    <script>
+        window.showToast = function (message, type) {
+            var region = document.getElementById('globalToastRegion');
+            if (!region) return;
+            var item = document.createElement('div');
+            item.className = 'toast-item toast-' + (type || 'info');
+            item.textContent = message;
+            region.appendChild(item);
+            setTimeout(function () {
+                if (item.parentNode) item.parentNode.removeChild(item);
+            }, 3500);
+        };
+    </script>
+    {% block scripts %}{% endblock %}
+</body>
+</html>

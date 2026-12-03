@@ -1,0 +1,130 @@
+{% extends "base.html" %}
+
+{% block title %}Performance Comparison | AES-128 vs Blowfish{% endblock %}
+
+{% block head %}
+<script src="{{ url_for('static', filename='js/chart.umd.min.js') }}"></script>
+{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div class="header-icon" aria-hidden="true">
+        <svg class="icon icon-lg" viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+    </div>
+    <div>
+        <h1>Performance Comparison: AES-128-CBC vs Blowfish-CBC</h1>
+        <p>Live cryptographic benchmarking evaluating encryption latency (ms) and throughput (KB/s) across payload sizes from 10 KB to 1,000 KB.</p>
+    </div>
+</div>
+
+<div id="benchmarkAlert" class="alert-box" role="alert" aria-live="polite" style="display: none;"></div>
+
+<div class="comparison-layout">
+    <section class="card" aria-labelledby="benchmarkHeading">
+        <div class="card-header">
+            <h2 id="benchmarkHeading">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span>Real-Time Comparative Benchmark</span>
+            </h2>
+            <button type="button" class="btn btn-primary btn-sm" id="runBenchmarkBtn">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                <span>Run Benchmark</span>
+            </button>
+        </div>
+
+        <div class="panel-body">
+            <p class="text-muted">Executes 3 averaged encryptions per payload size directly on the backend CPU and updates both charts dynamically.</p>
+
+            <div class="charts-row">
+                <div class="chart-wrapper">
+                    <h3>Encryption Latency (ms) &mdash; Lower is Better</h3>
+                    <div class="chart-canvas-box">
+                        <canvas id="latencyChart" aria-label="AES vs Blowfish Encryption Latency Chart" role="img"></canvas>
+                    </div>
+                </div>
+
+                <div class="chart-wrapper">
+                    <h3>Throughput (KB/s) &mdash; Higher is Better</h3>
+                    <div class="chart-canvas-box">
+                        <canvas id="throughputChart" aria-label="AES vs Blowfish Throughput Chart" role="img"></canvas>
+                    </div>
+                </div>
+            </div>
+
+            <div class="table-container" style="margin-top: 1.5rem;" tabindex="0" role="region" aria-label="Live benchmark results table">
+                <table class="data-table" id="benchmarkTable">
+                    <thead>
+                        <tr>
+                            <th>Payload Size</th>
+                            <th>AES-128 Latency (ms)</th>
+                            <th>Blowfish Latency (ms)</th>
+                            <th>AES-128 Throughput (KB/s)</th>
+                            <th>Blowfish Throughput (KB/s)</th>
+                            <th>Faster Cipher</th>
+                        </tr>
+                    </thead>
+                    <tbody id="benchmarkTableBody">
+                        <tr>
+                            <td colspan="6" class="text-center text-muted">Click "Run Benchmark" to execute live tests.</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="card" style="margin-top: 2rem;" aria-labelledby="historyHeading">
+        <div class="card-header">
+            <h2 id="historyHeading">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                <span>Historical Transfer Benchmarks</span>
+            </h2>
+            <span class="badge badge-info">Recent Transfers</span>
+        </div>
+        <div class="panel-body">
+            <div class="table-container" tabindex="0" role="region" aria-label="Historical transfer benchmarks table">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>Transfer ID</th>
+                            <th>File Name</th>
+                            <th>Size (KB)</th>
+                            <th>Cipher Used</th>
+                            <th>Encryption Time</th>
+                            <th>Throughput</th>
+                            <th>Timestamp</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% if transfers %}
+                            {% for t in transfers %}
+                            <tr>
+                                <td><code>{{ t.id }}</code></td>
+                                <td><strong>{{ t.original_filename }}</strong></td>
+                                <td class="mono">{{ "%.2f"|format(t.file_size_bytes / 1024.0) }} KB</td>
+                                <td>
+                                    <span class="badge {% if t.cipher_type == 'AES' %}badge-success{% else %}badge-warning{% endif %}">
+                                        {{ t.cipher_type }}
+                                    </span>
+                                </td>
+                                <td class="mono">{{ "%.2f"|format(t.enc_time_ms) }} ms</td>
+                                <td class="mono">{{ "%.1f"|format(t.throughput_kb_s) }} KB/s</td>
+                                <td class="mono">{{ t.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</td>
+                            </tr>
+                            {% endfor %}
+                        {% else %}
+                            <tr>
+                                <td colspan="7" class="text-center text-muted">No files encrypted yet. Go to <a href="/sender">Sender Portal</a> to encrypt a file.</td>
+                            </tr>
+                        {% endif %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/comparison.js') }}"></script>
+{% endblock %}
