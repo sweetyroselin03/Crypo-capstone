@@ -129,9 +129,17 @@ class TestRoutesAndSecurityExtended(unittest.TestCase):
         rec_b_id, rec_b_csrf = self._register_or_login(rec_b_c, "ext_rec_b", "receiver")
         self._enroll_synthetic_eye(rec_b_id, seed=99)
 
-        # Sender cannot send to an unenrolled receiver
+        # Sender search displays registered receiver names with enrollment flag (but excludes senders)
         rec_unenrolled = app.test_client()
         un_id, _ = self._register_or_login(rec_unenrolled, "ext_rec_unenrolled", "receiver")
+        search_res = sender_c.get("/api/sender/receivers?q=ext_rec").get_json()
+        self.assertTrue(search_res["success"])
+        by_name = {r["username"]: r["enrolled"] for r in search_res["receivers"]}
+        self.assertTrue(by_name.get("ext_rec_a"))
+        self.assertFalse(by_name.get("ext_rec_unenrolled"))
+        self.assertNotIn("ext_sender_rbac", by_name)
+
+        # Sender still cannot send to an unenrolled receiver
         bad_send = sender_c.post(
             "/sender/upload",
             headers={"X-CSRFToken": sender_csrf},

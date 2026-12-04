@@ -66,8 +66,15 @@ class EyeDetector:
         if brightness > max_brightness:
             raise QualityError(f"Frame overexposed ({brightness:.1f} > {max_brightness}). Reduce glare.")
 
-        # Laplacian variance blur check
-        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        # Laplacian variance blur check (evaluate full frame and center subject ROI so smooth walls do not fail sharp faces)
+        full_lap = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        h, w = gray.shape[:2]
+        if h >= 40 and w >= 40:
+            center_roi = gray[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4]
+            center_lap = float(cv2.Laplacian(center_roi, cv2.CV_64F).var())
+            lap_var = max(full_lap, center_lap)
+        else:
+            lap_var = full_lap
         if lap_var < min_laplacian_var:
             raise QualityError(f"Frame too blurry (sharpness score {lap_var:.1f} < {min_laplacian_var}). Hold still.")
 
@@ -148,6 +155,13 @@ class EyeDetector:
 
                     avg_ear = float((left_ear + right_ear) / 2.0)
 
+                    # Incorporate MediaPipe eye-blink blendshapes when available for reliable real-webcam blinks
+                    if getattr(result, "face_blendshapes", None) and len(result.face_blendshapes) > 0:
+                        blend = {b.category_name: b.score for b in result.face_blendshapes[0]}
+                        blink_score = max(blend.get("eyeBlinkLeft", 0.0), blend.get("eyeBlinkRight", 0.0))
+                        if blink_score >= 0.45:
+                            avg_ear = min(avg_ear, 0.14)
+
                     # Crop left eye bounding box with padding
                     pts_left = np.array([to_coords(i) for i in [33, 133, 160, 158, 153, 144, 468]], dtype=np.int32)
                     lx, ly, lw, lh = cv2.boundingRect(pts_left)
@@ -201,7 +215,8 @@ class EyeDetector:
             eye_h = int(fh * 0.22)
             left_crop = gray[fy + int(fh * 0.2):fy + int(fh * 0.2) + eye_h, fx + int(fw * 0.12):fx + int(fw * 0.12) + eye_w]
             right_crop = gray[fy + int(fh * 0.2):fy + int(fh * 0.2) + eye_h, fx + int(fw * 0.58):fx + int(fw * 0.58) + eye_w]
-            avg_ear = 0.28
+            # 0 open eyes detected inside a valid frontal face indicates closed/blinking eyelids
+            avg_ear = 0.14 if len(eyes) == 0 else 0.25
         else:
             # Sort detected eyes by x-coordinate (left vs right)
             sorted_eyes = sorted(eyes, key=lambda e: e[0])

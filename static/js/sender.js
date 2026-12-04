@@ -84,13 +84,53 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    // Live search of eye-enrolled receivers
+    // Live search of registered receivers (enrolled selectable; pending clearly labeled)
+    const receiverSearchResults = document.getElementById('receiverSearchResults');
     let searchTimer = null;
+
+    function renderReceiverMatches(receivers, queryText) {
+        if (!receiverSearchResults) return;
+        if (!queryText) {
+            receiverSearchResults.style.display = 'none';
+            receiverSearchResults.innerHTML = '';
+            return;
+        }
+        receiverSearchResults.innerHTML = '';
+        receiverSearchResults.style.display = 'flex';
+        if (receivers.length === 0) {
+            const empty = document.createElement('span');
+            empty.className = 'text-muted';
+            empty.style.fontSize = 'var(--text-xs)';
+            empty.textContent = `No registered receiver matching "${queryText}".`;
+            receiverSearchResults.appendChild(empty);
+            return;
+        }
+        receivers.forEach(r => {
+            if (r.enrolled) {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'btn btn-sm btn-outline receiver-match-chip';
+                btn.textContent = `${r.username} (${r.email}) — Enrolled`;
+                btn.addEventListener('click', () => {
+                    recipientSelect.value = String(r.id);
+                    showSenderAlert(`Selected receiver: ${r.username}`, 'info');
+                });
+                receiverSearchResults.appendChild(btn);
+            } else {
+                const span = document.createElement('span');
+                span.className = 'badge badge-warning';
+                span.textContent = `${r.username} (${r.email}) — Eye Enrollment Pending`;
+                receiverSearchResults.appendChild(span);
+            }
+        });
+    }
+
     if (receiverSearchInput && recipientSelect) {
         receiverSearchInput.addEventListener('input', () => {
             clearTimeout(searchTimer);
             searchTimer = setTimeout(async () => {
-                const q = encodeURIComponent(receiverSearchInput.value.trim());
+                const rawQuery = receiverSearchInput.value.trim();
+                const q = encodeURIComponent(rawQuery);
                 try {
                     const res = await fetch(`/api/sender/receivers?q=${q}`);
                     const data = await window.parseJsonResponse(res);
@@ -100,24 +140,33 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (data.receivers.length === 0) {
                         const opt = document.createElement('option');
                         opt.value = '';
-                        opt.textContent = 'No matching enrolled receivers found';
+                        opt.textContent = 'No matching registered receivers found';
                         recipientSelect.appendChild(opt);
                     } else {
                         const placeholder = document.createElement('option');
                         placeholder.value = '';
                         placeholder.textContent = '-- Choose an enrolled receiver --';
                         recipientSelect.appendChild(placeholder);
+                        const enrolledList = [];
                         data.receivers.forEach(r => {
                             const opt = document.createElement('option');
-                            opt.value = String(r.id);
-                            opt.textContent = `${r.username} (${r.email})`;
-                            if (String(r.id) === prevVal) opt.selected = true;
+                            if (r.enrolled) {
+                                opt.value = String(r.id);
+                                opt.textContent = `${r.username} (${r.email})`;
+                                if (String(r.id) === prevVal) opt.selected = true;
+                                enrolledList.push(r);
+                            } else {
+                                opt.value = '';
+                                opt.disabled = true;
+                                opt.textContent = `${r.username} (${r.email}) — Eye Enrollment Pending`;
+                            }
                             recipientSelect.appendChild(opt);
                         });
-                        if (data.receivers.length === 1 && !recipientSelect.value) {
-                            recipientSelect.value = String(data.receivers[0].id);
+                        if (enrolledList.length === 1 && !recipientSelect.value) {
+                            recipientSelect.value = String(enrolledList[0].id);
                         }
                     }
+                    renderReceiverMatches(data.receivers, rawQuery);
                 } catch (err) {
                     // Preserve existing options silently on transient search error
                 }

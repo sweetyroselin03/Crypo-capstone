@@ -32,19 +32,24 @@
                         <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                         <span>1. Select Enrolled Receiver</span>
                     </label>
-                    <input type="search" id="receiverSearchInput" class="form-control" placeholder="Search enrolled receivers by username or email..." style="margin-bottom: var(--space-2);">
+                    <input type="search" id="receiverSearchInput" class="form-control" placeholder="Search registered receivers by username or email..." style="margin-bottom: var(--space-2);">
+                    <div id="receiverSearchResults" class="receiver-search-results" aria-live="polite" style="display: none;"></div>
                     <label for="recipientSelect" class="sr-only">Choose Enrolled Receiver</label>
                     <select id="recipientSelect" name="recipient_id" class="form-control" required>
                         {% if initial_receivers %}
                             <option value="">-- Choose an enrolled receiver --</option>
                             {% for rec in initial_receivers %}
-                                <option value="{{ rec.id }}">{{ rec.username }} ({{ rec.email }})</option>
+                                {% if rec.enrolled %}
+                                    <option value="{{ rec.id }}">{{ rec.username }} ({{ rec.email }})</option>
+                                {% else %}
+                                    <option value="" disabled>{{ rec.username }} ({{ rec.email }}) &mdash; Eye Enrollment Pending</option>
+                                {% endif %}
                             {% endfor %}
                         {% else %}
-                            <option value="">No eye-enrolled receivers available yet</option>
+                            <option value="">No registered receivers available yet</option>
                         {% endif %}
                     </select>
-                    <small id="receiverHelpText" class="form-help">Only receiver accounts that have completed one-time biometric eye enrollment appear here.</small>
+                    <small id="receiverHelpText" class="form-help">All registered receivers appear in search; only eye-enrolled receivers can receive encrypted files.</small>
                 </div>
 
                 <div class="form-group">

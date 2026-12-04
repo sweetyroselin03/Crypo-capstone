@@ -1,6 +1,7 @@
 document.addEventListener('DOMContentLoaded', () => {
     let activeStream = null;
-    let verifyInterval = null;
+    let pollingVerify = false;
+    let verifyTimer = null;
     let countdownInterval = null;
     let lockoutTimerInterval = null;
     let secretKeyData = null;
@@ -115,13 +116,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function stopCamera() {
+        pollingVerify = false;
+        if (verifyTimer) {
+            clearTimeout(verifyTimer);
+            verifyTimer = null;
+        }
         if (activeStream) {
             activeStream.getTracks().forEach(track => track.stop());
             activeStream = null;
-        }
-        if (verifyInterval) {
-            clearInterval(verifyInterval);
-            verifyInterval = null;
         }
     }
 
@@ -471,8 +473,17 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         startVerifyBtn.disabled = true;
         startVerifyBtn.innerHTML = ICONS.spinner + '<span>Verifying Biometrics...</span>';
-        verifyInterval = setInterval(sendVerifyFrame, 400);
+        pollingVerify = true;
+        verifyLoop();
     });
+
+    async function verifyLoop() {
+        if (!pollingVerify) return;
+        await sendVerifyFrame();
+        if (pollingVerify) {
+            verifyTimer = setTimeout(verifyLoop, 120);
+        }
+    }
 
     async function sendVerifyFrame() {
         const frameB64 = captureVideoFrameBase64(verifyVideo, verifyCanvas);
@@ -501,8 +512,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             if (data.success && data.match) {
-                clearInterval(verifyInterval);
-                verifyInterval = null;
+                pollingVerify = false;
                 livenessPrompt.innerHTML = '<strong>Liveness Verified:</strong> Identity confirmed';
                 verifyFeedback.textContent = data.message;
                 showAlert('Biometric match confirmed. Decrypting file...', 'success');
@@ -516,15 +526,13 @@ document.addEventListener('DOMContentLoaded', () => {
                     eyeAttemptsLabel.textContent = `Verification Attempts Left: ${data.attempts_left}`;
                 }
                 if (data.locked || res.status === 423) {
-                    clearInterval(verifyInterval);
-                    verifyInterval = null;
+                    pollingVerify = false;
                     showLockoutScreen(data.message || '3 failed eye verification attempts exceeded. Locked for 15 minutes.');
                 } else {
+                    pollingVerify = false;
                     verifyFeedback.textContent = data.message || 'Verification failed.';
                     startVerifyBtn.disabled = false;
                     startVerifyBtn.textContent = 'Retry Live Eye Verification';
-                    clearInterval(verifyInterval);
-                    verifyInterval = null;
                 }
             }
         } catch (err) {

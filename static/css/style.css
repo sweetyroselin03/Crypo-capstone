@@ -1835,3 +1835,14 @@ code, pre, .mono, .code-text {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+.receiver-search-results {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.receiver-match-chip {
+  font-size: var(--text-xs);
+}

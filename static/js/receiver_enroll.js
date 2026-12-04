@@ -3,8 +3,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const RING_CIRCUMFERENCE = 163.36;
 
     let activeStream = null;
-    let enrollInterval = null;
-    let verifyInterval = null;
+    let pollingEnroll = false;
+    let enrollTimer = null;
+    let pollingVerify = false;
+    let verifyTimer = null;
+    let isFinalizing = false;
+    let lastCapturedCount = 0;
 
     const enrollAlert = document.getElementById('enrollAlert');
     const enrollmentCaptureSection = document.getElementById('enrollmentCaptureSection');
@@ -17,6 +21,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const sharpnessBadge = document.getElementById('sharpnessBadge');
     const lightingBadge = document.getElementById('lightingBadge');
     const livenessEnrollBadge = document.getElementById('livenessEnrollBadge');
+    const enrollLivenessInline = document.getElementById('enrollLivenessInline');
     const startEnrollCaptureBtn = document.getElementById('startEnrollCaptureBtn');
     const resetEnrollBufferBtn = document.getElementById('resetEnrollBufferBtn');
 
@@ -42,17 +47,19 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function stopCamera() {
+        pollingEnroll = false;
+        pollingVerify = false;
+        if (enrollTimer) {
+            clearTimeout(enrollTimer);
+            enrollTimer = null;
+        }
+        if (verifyTimer) {
+            clearTimeout(verifyTimer);
+            verifyTimer = null;
+        }
         if (activeStream) {
             activeStream.getTracks().forEach(t => t.stop());
             activeStream = null;
-        }
-        if (enrollInterval) {
-            clearInterval(enrollInterval);
-            enrollInterval = null;
-        }
-        if (verifyInterval) {
-            clearInterval(verifyInterval);
-            verifyInterval = null;
         }
     }
 
@@ -84,12 +91,29 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function updateProgress(captured, target) {
+        lastCapturedCount = captured;
         const pct = Math.min(100, Math.round((captured / target) * 100));
         enrollProgressBar.style.width = `${pct}%`;
         enrollProgressBar.textContent = `${pct}%`;
         enrollProgressLabel.textContent = `Captured ${captured} / ${target} quality frames`;
         if (enrollProgressRing) {
             enrollProgressRing.style.strokeDashoffset = String(RING_CIRCUMFERENCE - (pct / 100) * RING_CIRCUMFERENCE);
+        }
+    }
+
+    function updateBlinkBadges(passed, promptText) {
+        const cls = passed ? 'badge badge-success' : 'badge badge-warning';
+        const txt = passed ? 'Blink Check: Confirmed' : 'Blink Check: Blink Naturally Once';
+        if (livenessEnrollBadge) {
+            livenessEnrollBadge.className = cls;
+            livenessEnrollBadge.textContent = txt;
+        }
+        if (enrollLivenessInline) {
+            enrollLivenessInline.className = cls;
+            enrollLivenessInline.textContent = txt;
+        }
+        if (promptText && enrollFeedback && !passed && lastCapturedCount >= cfg.targetFrames) {
+            enrollFeedback.textContent = `20/20 frames captured — ${promptText}`;
         }
     }
 
@@ -117,6 +141,48 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    async function verifyExistingLoop() {
+        if (!pollingVerify) return;
+        const frame = captureFrame(verifyExistingVideo, verifyExistingCanvas);
+        if (frame) {
+            try {
+                const res = await fetch('/api/receiver/enroll/verify-existing-frame', {
+                    method: 'POST',
+                    headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ frame })
+                });
+                const data = await window.parseJsonResponse(res);
+                if (data.liveness_pending) {
+                    reauthLivenessPrompt.innerHTML = `<strong>Blink Now:</strong> ${data.prompt}`;
+                    reauthFeedback.textContent = data.prompt;
+                } else if (data.quality_error) {
+                    reauthFeedback.textContent = data.message;
+                } else if (data.success && data.match) {
+                    pollingVerify = false;
+                    await stopCamera();
+                    reauthFeedback.textContent = data.message;
+                    unlockedManageActions.style.display = 'flex';
+                    showAlert(data.message, 'success');
+                    return;
+                } else {
+                    pollingVerify = false;
+                    startVerifyExistingBtn.disabled = false;
+                    reauthFeedback.textContent = data.message || 'Existing eye scan did not match.';
+                    showAlert(data.message || 'Existing eye scan verification failed.');
+                    return;
+                }
+            } catch (err) {
+                pollingVerify = false;
+                startVerifyExistingBtn.disabled = false;
+                showAlert(err.message);
+                return;
+            }
+        }
+        if (pollingVerify) {
+            verifyTimer = setTimeout(verifyExistingLoop, 150);
+        }
+    }
+
     if (startVerifyExistingBtn) {
         startVerifyExistingBtn.addEventListener('click', async () => {
             if (!activeStream) {
@@ -124,45 +190,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!ok) return;
             }
             startVerifyExistingBtn.disabled = true;
-            verifyInterval = setInterval(async () => {
-                const frame = captureFrame(verifyExistingVideo, verifyExistingCanvas);
-                if (!frame) return;
-                try {
-                    const res = await fetch('/api/receiver/enroll/verify-existing-frame', {
-                        method: 'POST',
-                        headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
-                        body: JSON.stringify({ frame })
-                    });
-                    const data = await window.parseJsonResponse(res);
-                    if (data.liveness_pending) {
-                        reauthLivenessPrompt.innerHTML = `<strong>Blink Now:</strong> ${data.prompt}`;
-                        reauthFeedback.textContent = data.prompt;
-                        return;
-                    }
-                    if (data.quality_error) {
-                        reauthFeedback.textContent = data.message;
-                        return;
-                    }
-                    if (data.success && data.match) {
-                        clearInterval(verifyInterval);
-                        verifyInterval = null;
-                        await stopCamera();
-                        reauthFeedback.textContent = data.message;
-                        unlockedManageActions.style.display = 'flex';
-                        showAlert(data.message, 'success');
-                    } else {
-                        clearInterval(verifyInterval);
-                        verifyInterval = null;
-                        startVerifyExistingBtn.disabled = false;
-                        reauthFeedback.textContent = data.message || 'Existing eye scan did not match.';
-                        showAlert(data.message || 'Existing eye scan verification failed.');
-                    }
-                } catch (err) {
-                    clearInterval(verifyInterval);
-                    startVerifyExistingBtn.disabled = false;
-                    showAlert(err.message);
-                }
-            }, 400);
+            pollingVerify = true;
+            verifyExistingLoop();
         });
     }
 
@@ -195,61 +224,70 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    async function runEnrollFrame() {
+    async function enrollLoop() {
+        if (!pollingEnroll || isFinalizing) return;
         const frame = captureFrame(enrollVideo, enrollCanvas);
-        if (!frame) return;
-        try {
-            const res = await fetch('/api/receiver/enroll/frame', {
-                method: 'POST',
-                headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
-                body: JSON.stringify({ frame })
-            });
-            const data = await window.parseJsonResponse(res);
-            if (data.quality_error) {
-                const msg = data.message || 'Low quality frame';
-                enrollFeedback.textContent = msg;
-                if (sharpnessBadge) {
-                    const blurry = msg.toLowerCase().includes('blur');
-                    sharpnessBadge.className = blurry ? 'badge badge-warning' : 'badge badge-success';
-                    sharpnessBadge.textContent = blurry ? 'Sharpness: Too Blurry' : 'Sharpness: OK';
-                }
-                if (lightingBadge) {
-                    const badLight = msg.toLowerCase().includes('dark') || msg.toLowerCase().includes('overexposed');
-                    lightingBadge.className = badLight ? 'badge badge-warning' : 'badge badge-success';
-                    lightingBadge.textContent = msg.toLowerCase().includes('dark') ? 'Lighting: Too Dark' : (msg.toLowerCase().includes('overexposed') ? 'Lighting: Glare' : 'Lighting: OK');
-                }
-                return;
-            }
-            if (data.success) {
-                if (sharpnessBadge) {
-                    sharpnessBadge.className = 'badge badge-success';
-                    sharpnessBadge.textContent = 'Sharpness: Good';
-                }
-                if (lightingBadge) {
-                    lightingBadge.className = 'badge badge-success';
-                    lightingBadge.textContent = 'Lighting: Good';
-                }
-                if (livenessEnrollBadge) {
-                    livenessEnrollBadge.className = data.liveness_passed ? 'badge badge-success' : 'badge badge-warning';
-                    livenessEnrollBadge.textContent = data.liveness_passed ? 'Blink Check: Confirmed' : 'Blink Check: Blink Naturally Once';
-                }
-                updateProgress(data.captured, data.target);
-                enrollFeedback.textContent = data.message;
+        if (frame) {
+            try {
+                const res = await fetch('/api/receiver/enroll/frame', {
+                    method: 'POST',
+                    headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ frame })
+                });
+                const data = await window.parseJsonResponse(res);
+                if (data.quality_error) {
+                    const msg = data.message || 'Low quality frame';
+                    enrollFeedback.textContent = lastCapturedCount >= cfg.targetFrames
+                        ? `${msg} (20/20 frames captured — hold steady in good lighting and blink naturally once to save.)`
+                        : msg;
+                    if (sharpnessBadge) {
+                        const blurry = msg.toLowerCase().includes('blur');
+                        sharpnessBadge.className = blurry ? 'badge badge-warning' : 'badge badge-success';
+                        sharpnessBadge.textContent = blurry ? 'Sharpness: Too Blurry' : 'Sharpness: OK';
+                    }
+                    if (lightingBadge) {
+                        const badLight = msg.toLowerCase().includes('dark') || msg.toLowerCase().includes('overexposed');
+                        lightingBadge.className = badLight ? 'badge badge-warning' : 'badge badge-success';
+                        lightingBadge.textContent = msg.toLowerCase().includes('dark') ? 'Lighting: Too Dark' : (msg.toLowerCase().includes('overexposed') ? 'Lighting: Glare' : 'Lighting: OK');
+                    }
+                } else if (data.success) {
+                    if (sharpnessBadge) {
+                        sharpnessBadge.className = 'badge badge-success';
+                        sharpnessBadge.textContent = 'Sharpness: Good';
+                    }
+                    if (lightingBadge) {
+                        lightingBadge.className = 'badge badge-success';
+                        lightingBadge.textContent = 'Lighting: Good';
+                    }
+                    updateProgress(data.captured, data.target);
+                    updateBlinkBadges(data.liveness_passed, data.liveness_prompt);
 
-                if (data.captured >= data.target && data.liveness_passed) {
-                    clearInterval(enrollInterval);
-                    enrollInterval = null;
-                    await finalizeEnrollment();
+                    if (data.captured >= data.target && !data.liveness_passed) {
+                        enrollFeedback.textContent = `20/20 frames captured — ${data.liveness_prompt || 'Blink naturally once to save your template!'}`;
+                    } else {
+                        enrollFeedback.textContent = data.message;
+                    }
+
+                    if (data.captured >= data.target && data.liveness_passed) {
+                        pollingEnroll = false;
+                        await finalizeEnrollment();
+                        return;
+                    }
+                } else {
+                    enrollFeedback.textContent = data.error || 'Frame rejected';
                 }
-            } else {
-                enrollFeedback.textContent = data.error || 'Frame rejected';
+            } catch (err) {
+                enrollFeedback.textContent = `Error: ${err.message}`;
             }
-        } catch (err) {
-            enrollFeedback.textContent = `Error: ${err.message}`;
+        }
+        if (pollingEnroll && !isFinalizing) {
+            enrollTimer = setTimeout(enrollLoop, 120);
         }
     }
 
     async function finalizeEnrollment() {
+        if (isFinalizing) return;
+        isFinalizing = true;
         enrollFeedback.textContent = 'Encrypting centroid biometric template with AES-256-GCM...';
         try {
             const res = await fetch('/api/receiver/enroll/complete', {
@@ -260,14 +298,14 @@ document.addEventListener('DOMContentLoaded', () => {
             if (data.success) {
                 await stopCamera();
                 showAlert(data.message, 'success');
-                setTimeout(() => {
-                    window.location.href = data.redirect_url || '/receiver/inbox';
-                }, 1000);
+                window.location.href = data.redirect_url || '/receiver/inbox';
             } else {
+                isFinalizing = false;
                 showAlert(data.error || 'Enrollment incomplete.');
                 startEnrollCaptureBtn.disabled = false;
             }
         } catch (err) {
+            isFinalizing = false;
             showAlert(err.message);
             startEnrollCaptureBtn.disabled = false;
         }
@@ -279,25 +317,34 @@ document.addEventListener('DOMContentLoaded', () => {
                 const ok = await startCamera(enrollVideo);
                 if (!ok) return;
             }
+            isFinalizing = false;
             startEnrollCaptureBtn.disabled = true;
-            enrollInterval = setInterval(runEnrollFrame, 350);
+            pollingEnroll = true;
+            enrollLoop();
         });
     }
 
     if (resetEnrollBufferBtn) {
         resetEnrollBufferBtn.addEventListener('click', async () => {
-            if (enrollInterval) {
-                clearInterval(enrollInterval);
-                enrollInterval = null;
+            pollingEnroll = false;
+            isFinalizing = false;
+            if (enrollTimer) {
+                clearTimeout(enrollTimer);
+                enrollTimer = null;
             }
             await fetch('/api/receiver/enroll/reset-buffer', {
                 method: 'POST',
                 headers: window.csrfHeaders()
             });
             updateProgress(0, cfg.targetFrames);
+            updateBlinkBadges(false, null);
             if (livenessEnrollBadge) {
                 livenessEnrollBadge.className = 'badge badge-primary';
                 livenessEnrollBadge.textContent = 'Blink Check: Pending';
+            }
+            if (enrollLivenessInline) {
+                enrollLivenessInline.className = 'badge badge-primary';
+                enrollLivenessInline.textContent = 'Blink Check: Pending';
             }
             startEnrollCaptureBtn.disabled = false;
             enrollFeedback.textContent = 'Capture buffer reset. Ready to capture again.';

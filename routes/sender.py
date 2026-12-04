@@ -37,17 +37,22 @@ def _get_max_upload_bytes() -> int:
 def sender_page():
     db = SessionLocal()
     try:
-        enrolled_receivers = (
-            db.query(User)
-            .join(BiometricTemplate, BiometricTemplate.user_id == User.id)
+        rows = (
+            db.query(User, BiometricTemplate.id)
+            .outerjoin(BiometricTemplate, BiometricTemplate.user_id == User.id)
             .filter(User.role == "receiver")
-            .order_by(User.username.asc())
+            .order_by(BiometricTemplate.id.isnot(None).desc(), User.username.asc())
             .limit(25)
             .all()
         )
         receivers_data = [
-            {"id": r.id, "username": r.username, "email": r.email}
-            for r in enrolled_receivers
+            {
+                "id": u.id,
+                "username": u.username,
+                "email": u.email,
+                "enrolled": tmpl_id is not None,
+            }
+            for u, tmpl_id in rows
         ]
     finally:
         db.close()
@@ -100,19 +105,24 @@ def search_enrolled_receivers():
     db = SessionLocal()
     try:
         query = (
-            db.query(User)
-            .join(BiometricTemplate, BiometricTemplate.user_id == User.id)
+            db.query(User, BiometricTemplate.id)
+            .outerjoin(BiometricTemplate, BiometricTemplate.user_id == User.id)
             .filter(User.role == "receiver")
         )
         if q:
             like = f"%{q}%"
             query = query.filter((User.username.ilike(like)) | (User.email.ilike(like)))
-        users = query.order_by(User.username.asc()).limit(25).all()
+        rows = query.order_by(BiometricTemplate.id.isnot(None).desc(), User.username.asc()).limit(25).all()
         return jsonify({
             "success": True,
             "receivers": [
-                {"id": u.id, "username": u.username, "email": u.email}
-                for u in users
+                {
+                    "id": u.id,
+                    "username": u.username,
+                    "email": u.email,
+                    "enrolled": tmpl_id is not None,
+                }
+                for u, tmpl_id in rows
             ],
         })
     finally:
