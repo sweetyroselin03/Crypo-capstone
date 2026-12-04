@@ -188,11 +188,17 @@ class TestRoutesAndSecurityExtended(unittest.TestCase):
     def test_enrollment_blink_requirement_and_re_enroll_security_guard(self):
         rec_c = app.test_client()
         rec_id, csrf = self._register_or_login(rec_c, "ext_enroll_rec", "receiver")
+        BiometricMatcher.delete_enrolled_template(rec_id)
 
         from routes.receiver import eye_detector, enrollment_buffers, enroll_liveness_trackers
+        from scripts.biometric_eval import _generate_synthetic_people
         orig_detect = eye_detector.detect_and_crop_eyes
-        eye1 = np.full((64, 64), 110, dtype=np.uint8)
-        eye2 = np.full((64, 64), 115, dtype=np.uint8)
+        rng_u = np.random.RandomState(404)
+        eye1 = rng_u.randint(35, 225, (64, 64), dtype=np.uint8)
+        eye2 = rng_u.randint(35, 225, (64, 64), dtype=np.uint8)
+        synth = _generate_synthetic_people(num_people=1, sessions_per_person=1, frames_per_session=1)
+        face_owner = eye_detector.detect_and_crop_eyes(synth["person_01"]["session_1"][0])["aligned_face"]
+        face_imp = cv2.rotate(cv2.bitwise_not(face_owner), cv2.ROTATE_180)
         dummy_frame = np.full((120, 120, 3), 128, dtype=np.uint8)
         _, dummy_buf = cv2.imencode(".jpg", dummy_frame)
         dummy_b64 = "data:image/jpeg;base64," + base64.b64encode(dummy_buf.tobytes()).decode("utf-8")
@@ -201,10 +207,17 @@ class TestRoutesAndSecurityExtended(unittest.TestCase):
             enrollment_buffers.pop(rec_id, None)
             enroll_liveness_trackers.pop(rec_id, None)
 
-            # Open eyes (no blink) for 16 frames -> enroll/complete must reject because blink liveness missing!
-            eye_detector.detect_and_crop_eyes = lambda img: {
-                "success": True, "left_eye": eye1, "right_eye": eye2, "ear": 0.28
-            }
+            # Open eyes (no blink) for 16 slightly varied frames -> enroll/complete must reject because blink liveness missing!
+            frame_idx = {"n": 0}
+            def _varied_owner(_img):
+                frame_idx["n"] += 1
+                k = frame_idx["n"]
+                f_var = face_owner.copy()
+                # Subtle synthetic pose/crop shift so near-duplicate dedupe keeps varied frames
+                cv2.circle(f_var, (20 + (k % 6) * 12, 20 + (k // 6) * 20), 9, (k * 13 % 250, 50, 200), -1)
+                return {"success": True, "left_eye": eye1, "right_eye": eye2, "aligned_face": f_var, "ear": 0.28}
+
+            eye_detector.detect_and_crop_eyes = _varied_owner
             for _ in range(16):
                 r_f = rec_c.post("/api/receiver/enroll/frame", headers={"X-CSRFToken": csrf}, json={"frame": dummy_b64})
                 self.assertEqual(r_f.status_code, 200)
@@ -215,10 +228,10 @@ class TestRoutesAndSecurityExtended(unittest.TestCase):
             self.assertTrue(r_no_blink.get_json().get("liveness_pending"))
 
             # Now perform natural blink -> enrollment completes!
-            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": eye1, "right_eye": eye2, "ear": 0.13}
+            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": eye1, "right_eye": eye2, "aligned_face": face_owner, "ear": 0.13}
             rec_c.post("/api/receiver/enroll/frame", headers={"X-CSRFToken": csrf}, json={"frame": dummy_b64})
             time.sleep(0.06)
-            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": eye1, "right_eye": eye2, "ear": 0.28}
+            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": eye1, "right_eye": eye2, "aligned_face": face_owner, "ear": 0.28}
             r_blink_ok = rec_c.post("/api/receiver/enroll/frame", headers={"X-CSRFToken": csrf}, json={"frame": dummy_b64})
             self.assertTrue(r_blink_ok.get_json()["liveness_passed"])
 
@@ -248,22 +261,22 @@ class TestRoutesAndSecurityExtended(unittest.TestCase):
             # Imposter eyes rejected with 401
             imp1 = np.random.randint(0, 255, (64, 64), dtype=np.uint8)
             imp2 = np.random.randint(0, 255, (64, 64), dtype=np.uint8)
-            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": imp1, "right_eye": imp2, "ear": 0.28}
+            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": imp1, "right_eye": imp2, "aligned_face": face_imp, "ear": 0.28}
             rec_c.post("/api/receiver/enroll/verify-existing-frame", headers={"X-CSRFToken": csrf}, json={"frame": dummy_b64})
-            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": imp1, "right_eye": imp2, "ear": 0.13}
+            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": imp1, "right_eye": imp2, "aligned_face": face_imp, "ear": 0.13}
             rec_c.post("/api/receiver/enroll/verify-existing-frame", headers={"X-CSRFToken": csrf}, json={"frame": dummy_b64})
             time.sleep(0.06)
-            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": imp1, "right_eye": imp2, "ear": 0.28}
+            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": imp1, "right_eye": imp2, "aligned_face": face_imp, "ear": 0.28}
             r_imp = rec_c.post("/api/receiver/enroll/verify-existing-frame", headers={"X-CSRFToken": csrf}, json={"frame": dummy_b64})
             self.assertEqual(r_imp.status_code, 401)
 
             # Genuine owner eyes + blink unlock deletion
-            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": eye1, "right_eye": eye2, "ear": 0.28}
+            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": eye1, "right_eye": eye2, "aligned_face": face_owner, "ear": 0.28}
             rec_c.post("/api/receiver/enroll/verify-existing-frame", headers={"X-CSRFToken": csrf}, json={"frame": dummy_b64})
-            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": eye1, "right_eye": eye2, "ear": 0.13}
+            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": eye1, "right_eye": eye2, "aligned_face": face_owner, "ear": 0.13}
             rec_c.post("/api/receiver/enroll/verify-existing-frame", headers={"X-CSRFToken": csrf}, json={"frame": dummy_b64})
             time.sleep(0.06)
-            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": eye1, "right_eye": eye2, "ear": 0.28}
+            eye_detector.detect_and_crop_eyes = lambda img: {"success": True, "left_eye": eye1, "right_eye": eye2, "aligned_face": face_owner, "ear": 0.28}
             r_match = rec_c.post("/api/receiver/enroll/verify-existing-frame", headers={"X-CSRFToken": csrf}, json={"frame": dummy_b64})
             self.assertEqual(r_match.status_code, 200)
             self.assertTrue(r_match.get_json()["match"])

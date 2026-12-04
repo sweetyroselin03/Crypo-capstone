@@ -3,6 +3,7 @@ import io
 import json
 import time
 import base64
+import secrets
 from datetime import datetime, timezone
 import cv2
 import numpy as np
@@ -39,13 +40,15 @@ liveness_trackers: dict[str, LivenessTracker] = {}
 enrollment_buffers: dict[int, list[np.ndarray]] = {}
 enroll_liveness_trackers: dict[int, LivenessTracker] = {}
 profile_verify_trackers: dict[int, LivenessTracker] = {}
+debug_session_state: dict[int, dict] = {}
 
 MAX_QR_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
-ENROLL_TARGET_FRAMES = 15
+ENROLL_TARGET_FRAMES = 18
 ENROLL_MIN_FRAMES = 15
+enrollment_poses: dict[int, set[str]] = {}
 
 
-def _extract_frames_from_request(data: dict, max_batch: int = 5) -> list[str]:
+def _extract_frames_from_request(data: dict, max_batch: int = 12) -> list[str]:
     frames = data.get("frames")
     if isinstance(frames, list) and len(frames) > 0:
         return [f for f in frames[:max_batch] if isinstance(f, str) and f]
@@ -53,6 +56,63 @@ def _extract_frames_from_request(data: dict, max_batch: int = 5) -> list[str]:
     if isinstance(frame, str) and frame:
         return [frame]
     return []
+
+
+def _issue_session_challenge(session_key: str, tracker: LivenessTracker | None = None) -> dict:
+    challenge_type = LivenessTracker.pick_random_challenge(
+        high_security=os.getenv("BIOMETRIC_HIGH_SECURITY", "0") == "1"
+    )
+    challenge = {
+        "id": secrets.token_hex(12),
+        "type": challenge_type,
+        "prompt": LivenessTracker.challenge_prompt(challenge_type),
+        "issued_at": time.time(),
+    }
+    session[session_key] = challenge
+    if tracker is not None:
+        tracker.reset(challenge_type=challenge_type)
+    return challenge
+
+
+def _expected_embedding_dim() -> int:
+    if BiometricFeatureExtractor.is_sface_ready():
+        return 128
+    return int(BiometricFeatureExtractor.extract_embedding(
+        np.zeros((64, 64), dtype=np.uint8),
+        np.zeros((64, 64), dtype=np.uint8),
+    ).shape[0])
+
+
+@receiver_bp.route("/biometric/models/face_landmarker.task", methods=["GET"])
+@role_required("receiver")
+def serve_face_landmarker_model():
+    model_path = EyeDetector.MODEL_PATH
+    if not os.path.exists(model_path):
+        return "Model not found", 404
+    resp = send_file(model_path, mimetype="application/octet-stream")
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
+
+
+@receiver_bp.route("/api/receiver/challenge", methods=["POST"])
+@role_required("receiver")
+def request_liveness_challenge():
+    data = request.get_json(silent=True) or {}
+    scope = (data.get("scope") or "verify").strip().lower()
+    uid = g.current_user.id
+    if scope == "profile":
+        tracker = get_profile_verify_tracker(uid)
+        ch = _issue_session_challenge("profile_verify_challenge", tracker)
+    else:
+        transfer_id = ReceiverStateMachine.get_current_transfer_id() or "pending"
+        tracker = get_liveness_tracker(f"{uid}:{transfer_id}")
+        ch = _issue_session_challenge("verify_challenge", tracker)
+    return jsonify({
+        "success": True,
+        "challenge_id": ch["id"],
+        "challenge_type": ch["type"],
+        "prompt": ch["prompt"],
+    })
 
 
 def get_liveness_tracker(key: str) -> LivenessTracker:
@@ -214,6 +274,7 @@ def enroll_page():
     session.pop("bio_change_pwd_ok", None)
     session.pop("bio_change_eye_ok", None)
     enrollment_buffers.pop(g.current_user.id, None)
+    enrollment_poses.pop(g.current_user.id, None)
     enroll_liveness_trackers.pop(g.current_user.id, None)
     profile_verify_trackers.pop(g.current_user.id, None)
     return render_template("receiver_enroll.html", template_info=tmpl_info, target_frames=ENROLL_TARGET_FRAMES)
@@ -237,53 +298,97 @@ def enroll_authorize_change():
     session["bio_change_pwd_ok"] = True
     session["bio_change_eye_ok"] = False
 
-    # Check if an existing stored template uses a legacy feature dimension so the user can upgrade smoothly
-    expected_dim = BiometricFeatureExtractor.extract_embedding(
-        np.zeros((64, 64), dtype=np.uint8),
-        np.zeros((64, 64), dtype=np.uint8),
-    ).shape
+    # Check if an existing stored template uses a legacy feature dimension/format so user can upgrade smoothly
+    expected_dim = _expected_embedding_dim()
     db = SessionLocal()
     try:
         tmpl = db.query(BiometricTemplate).filter(BiometricTemplate.user_id == g.current_user.id).first()
         if tmpl:
             try:
-                stored_emb = BiometricFeatureExtractor.decrypt_template(tmpl.encrypted_template, tmpl.nonce)
-                if stored_emb.shape != expected_dim:
-                    session["bio_change_eye_ok"] = True
-                    enrollment_buffers[g.current_user.id] = []
-                    get_enroll_liveness_tracker(g.current_user.id).reset(challenge_type="BLINK")
-                    return jsonify({
-                        "success": True,
-                        "legacy_upgrade": True,
-                        "message": "Password confirmed. Your existing template uses an older feature version and is unlocked for re-enrollment.",
-                    })
+                stored = BiometricFeatureExtractor.decrypt_prototypes(
+                    tmpl.encrypted_template, tmpl.nonce, user_id=g.current_user.id
+                )
+                is_legacy = stored.shape[1] != expected_dim
             except Exception:
-                pass
+                is_legacy = True
+            if is_legacy:
+                session["bio_change_eye_ok"] = True
+                enrollment_buffers[g.current_user.id] = []
+                enrollment_poses[g.current_user.id] = set()
+                get_enroll_liveness_tracker(g.current_user.id).reset(challenge_type="BLINK")
+                return jsonify({
+                    "success": True,
+                    "legacy_upgrade": True,
+                    "message": "Password confirmed. Your existing template uses an older feature version and is unlocked for re-enrollment.",
+                })
     finally:
         db.close()
 
     tracker = get_profile_verify_tracker(g.current_user.id)
-    tracker.reset(challenge_type="BLINK")
-    return jsonify({"success": True, "message": "Password confirmed. Now verify your existing eyes with a natural blink."})
+    ch = _issue_session_challenge("profile_verify_challenge", tracker)
+    return jsonify({
+        "success": True,
+        "challenge_id": ch["id"],
+        "challenge_type": ch["type"],
+        "prompt": ch["prompt"],
+        "message": f"Password confirmed. {ch['prompt']}",
+    })
 
 
-@receiver_bp.route("/api/receiver/enroll/verify-existing-frame", methods=["POST"])
-@role_required("receiver")
-def enroll_verify_existing_frame():
-    if not session.get("bio_change_pwd_ok"):
-        return jsonify({"success": False, "error": "Enter your login password first."}), 403
+def _consume_spoof_attempt(user_id: int, transfer_id: str | None, reason: str) -> dict:
+    """Consumes one failed attempt on explicit replay/spoof detection without running matcher."""
+    threshold = BiometricMatcher.get_threshold()
+    if transfer_id is None:
+        return {"match": False, "locked": False, "attempts_left": 0, "message": reason}
+    db = SessionLocal()
+    try:
+        transfer = db.query(Transfer).filter(Transfer.id == transfer_id).first()
+        if not transfer or transfer.recipient_id != user_id:
+            return {"match": False, "locked": False, "attempts_left": 0, "message": reason}
+        now = time.time()
+        transfer.failed_eye_attempts = (transfer.failed_eye_attempts or 0) + 1
+        attempts_left = max(0, BiometricMatcher.MAX_FAILED_ATTEMPTS - transfer.failed_eye_attempts)
+        locked = False
+        if transfer.failed_eye_attempts >= BiometricMatcher.MAX_FAILED_ATTEMPTS:
+            transfer.eye_locked_until = now + BiometricMatcher.LOCKOUT_DURATION_SECONDS
+            transfer.status = "locked"
+            locked = True
+            log_audit(step="EYE_VERIFY", status="LOCKED", details=f"Transfer {transfer_id} locked (replay/spoof detection)", transfer_id=transfer_id, user_id=user_id)
+        else:
+            log_audit(step="EYE_VERIFY", status="FAILURE", details=f"Liveness/replay failure on transfer {transfer_id}: {reason}", transfer_id=transfer_id, user_id=user_id)
+        db.commit()
+        return {"match": False, "locked": locked, "attempts_left": attempts_left, "threshold": threshold, "message": f"{reason} {attempts_left} attempt(s) remaining." if not locked else "Biometric verification locked for 15 minutes due to repeated failed attempts."}
+    finally:
+        db.close()
 
+
+def _handle_verification_request(uid: int, transfer_id: str | None, tracker: LivenessTracker, challenge_sess_key: str):
+    """
+    Shared server-side verification handler for both Step 4 transfer unlock and Step B profile re-auth.
+    Never trusts client-computed EAR, blink, or pose values.
+    """
     data = request.get_json(silent=True) or {}
-    raw_frames = _extract_frames_from_request(data, max_batch=4)
+    raw_frames = _extract_frames_from_request(data, max_batch=12)
     if not raw_frames:
         return jsonify({"success": False, "error": "No camera frame provided"}), 400
 
-    tracker = get_profile_verify_tracker(g.current_user.id)
+    mirrored = bool(data.get("mirrored", False))
+    timestamps = data.get("timestamps")
+    if not isinstance(timestamps, list):
+        timestamps = None
+    is_burst = bool(data.get("burst")) or len(raw_frames) >= 5
+
+    active_ch = session.get(challenge_sess_key) or {"id": None, "type": "BLINK_ONCE"}
+    req_ch_id = data.get("challenge_id")
+    if active_ch.get("id") and req_ch_id and req_ch_id != active_ch["id"]:
+        return jsonify({"success": False, "error": "Stale or mismatched liveness challenge. Request a new challenge."}), 400
+    challenge_type = active_ch.get("type", "BLINK_ONCE") if (is_burst or req_ch_id) else "BLINK"
+
+    detections = []
     passed_open = []
     last_quality_error = None
     last_ear = 0.0
     last_liveness = None
-    valid_count = 0
 
     for frame_b64 in raw_frames:
         try:
@@ -296,76 +401,153 @@ def enroll_verify_existing_frame():
             continue
 
         try:
+            if mirrored:
+                img_bgr = cv2.flip(img_bgr, 1)
             detection = eye_detector.detect_and_crop_eyes(img_bgr)
         except QualityError as qe:
             last_quality_error = str(qe)
             continue
         except Exception:
-            current_app.logger.exception("Biometric change verification detection failed")
+            current_app.logger.exception("Biometric verification frame detection error")
             return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
         finally:
             img_bgr = None
             del img_bgr
 
-        valid_count += 1
+        detections.append(detection)
         last_ear = float(detection["ear"])
-        if len(raw_frames) > 1 and tracker.state == "BLINKING" and last_ear >= tracker.EAR_OPEN_THRESHOLD:
-            time.sleep(0.055)
-        last_liveness = tracker.update(last_ear, detection["left_eye"])
-        if last_liveness["liveness_passed"] and last_ear >= 0.235:
-            passed_open.append(detection)
+        if not is_burst:
+            if len(raw_frames) > 1 and tracker.state == "BLINKING" and last_ear >= tracker.EAR_OPEN_THRESHOLD:
+                time.sleep(0.055)
+            last_liveness = tracker.update(last_ear, detection["left_eye"])
+            if last_liveness["liveness_passed"] and last_ear >= 0.235:
+                passed_open.append(detection)
 
-    if valid_count == 0:
+    if not detections:
         return jsonify({
             "success": False,
             "quality_error": True,
-            "message": last_quality_error or "Low quality frame. Hold steady in even lighting.",
+            "message": last_quality_error or "Low quality frames. Look straight at the camera in even light.",
         }), 422
 
-    if not last_liveness or not last_liveness["liveness_passed"]:
-        return jsonify({
-            "success": False,
-            "liveness_pending": True,
-            "ear": round(last_ear, 3),
-            "prompt": last_liveness["prompt"] if last_liveness else "Blink naturally once to verify.",
-            "message": last_liveness["prompt"] if last_liveness else "Blink naturally once to verify.",
-        })
+    if is_burst:
+        burst_res = LivenessTracker.evaluate_burst(
+            detections,
+            challenge_type=challenge_type,
+            timestamps=timestamps,
+            high_security=os.getenv("BIOMETRIC_HIGH_SECURITY", "0") == "1",
+        )
+        if not burst_res["liveness_passed"]:
+            replay_info = burst_res.get("replay_check") or {}
+            if replay_info and not replay_info.get("passed", True):
+                spoof_res = _consume_spoof_attempt(uid, transfer_id, burst_res["reason"])
+                new_ch = _issue_session_challenge(challenge_sess_key, tracker)
+                return jsonify({
+                    "success": False,
+                    "match": False,
+                    "liveness_failed": True,
+                    "locked": spoof_res.get("locked", False),
+                    "attempts_left": spoof_res.get("attempts_left", 0),
+                    "next_challenge": new_ch,
+                    "message": spoof_res["message"],
+                }), (423 if spoof_res.get("locked") else 401)
+            new_ch = _issue_session_challenge(challenge_sess_key, tracker)
+            return jsonify({
+                "success": False,
+                "match": False,
+                "liveness_failed": True,
+                "next_challenge": new_ch,
+                "message": burst_res["reason"],
+            }), 400
 
-    if not passed_open:
-        return jsonify({
-            "success": False,
-            "liveness_pending": True,
-            "ear": round(last_ear, 3),
-            "prompt": "Blink confirmed! Keep eyes steady and wide open...",
-            "message": "Blink confirmed! Keep eyes steady and wide open...",
-        })
+        open_dets = burst_res["open_detections"][:10]
+        if len(open_dets) < 3:
+            return jsonify({
+                "success": False,
+                "quality_error": True,
+                "message": "Hold steady looking straight at the camera after completing the prompt.",
+            }), 422
+        embs = [BiometricFeatureExtractor.extract_from_detection(d) for d in open_dets]
+    else:
+        if not last_liveness or not last_liveness["liveness_passed"]:
+            return jsonify({
+                "success": False,
+                "liveness_pending": True,
+                "ear": round(last_ear, 3),
+                "state": last_liveness["state"] if last_liveness else tracker.state,
+                "prompt": last_liveness["prompt"] if last_liveness else "Blink naturally once to verify.",
+                "message": last_liveness["prompt"] if last_liveness else "Blink naturally once to verify.",
+            })
+        if not passed_open:
+            return jsonify({
+                "success": False,
+                "liveness_pending": True,
+                "ear": round(last_ear, 3),
+                "state": "SETTLING",
+                "prompt": "Blink confirmed! Keep eyes steady and wide open...",
+                "message": "Blink confirmed! Keep eyes steady and wide open...",
+            })
+        embs = [BiometricFeatureExtractor.extract_from_detection(d) for d in passed_open[-4:]]
 
-    embs = [
-        BiometricFeatureExtractor.extract_embedding(det["left_eye"], det["right_eye"])
-        for det in passed_open[-2:]
-    ]
-    emb = np.mean(embs, axis=0)
-    emb = (emb / (np.linalg.norm(emb) + 1e-10)).astype(np.float32)
+    match_result = BiometricMatcher.verify_live_burst(
+        user_id=uid,
+        query_embeddings=embs,
+        transfer_id=transfer_id,
+    )
 
-    match_res = BiometricMatcher.verify_live_scan(user_id=g.current_user.id, query_embedding=emb, transfer_id=None)
-    if match_res["match"]:
-        session["bio_change_eye_ok"] = True
-        enrollment_buffers[g.current_user.id] = []
-        get_enroll_liveness_tracker(g.current_user.id).reset(challenge_type="BLINK")
-        return jsonify({
+    if match_result.get("unauthorized"):
+        return jsonify({"success": False, "error": match_result["message"]}), 403
+
+    debug_on = _is_biometric_debug_enabled()
+    if match_result["match"]:
+        payload = {
             "success": True,
             "match": True,
-            "similarity": match_res["similarity"],
-            "message": "Existing eye scan verified. You may now re-enroll or delete your template.",
-        })
+            "message": match_result["message"],
+        }
+        if transfer_id is not None:
+            ReceiverStateMachine.transition_to(ReceiverState.EYE_VERIFIED, user_id=uid, transfer_id=transfer_id)
+            payload["next_step"] = ReceiverState.DATA_VIEW.value
+        else:
+            session["bio_change_eye_ok"] = True
+            enrollment_buffers[uid] = []
+            enrollment_poses[uid] = set()
+            get_enroll_liveness_tracker(uid).reset(challenge_type="BLINK")
+            payload["message"] = "Existing scan verified. You may now re-enroll or delete your template."
+        if debug_on:
+            payload["similarity"] = match_result["similarity"]
+            payload["distance"] = match_result["distance"]
+            payload["threshold"] = match_result["threshold"]
+            payload["frames_evaluated"] = match_result.get("frames_evaluated", len(embs))
+        return jsonify(payload)
 
-    tracker.reset(challenge_type="BLINK")
-    return jsonify({
+    new_ch = None
+    if not match_result.get("locked"):
+        new_ch = _issue_session_challenge(challenge_sess_key, tracker)
+        tracker.reset(challenge_type="BLINK" if not is_burst else new_ch["type"])
+
+    fail_payload = {
         "success": False,
         "match": False,
-        "similarity": match_res.get("similarity", 0.0),
-        "message": match_res["message"],
-    }), 401
+        "locked": match_result.get("locked", False),
+        "attempts_left": match_result.get("attempts_left", 0),
+        "next_challenge": new_ch,
+        "message": match_result["message"],
+    }
+    if debug_on:
+        fail_payload["similarity"] = match_result.get("similarity", 0.0)
+        fail_payload["distance"] = match_result.get("distance", 1.0)
+        fail_payload["threshold"] = match_result.get("threshold", BiometricMatcher.get_threshold())
+    return jsonify(fail_payload), (423 if match_result.get("locked") else 401)
+
+
+@receiver_bp.route("/api/receiver/enroll/verify-existing-frame", methods=["POST"])
+@role_required("receiver")
+def enroll_verify_existing_frame():
+    if not session.get("bio_change_pwd_ok"):
+        return jsonify({"success": False, "error": "Enter your login password first."}), 403
+    uid = g.current_user.id
+    return _handle_verification_request(uid, None, get_profile_verify_tracker(uid), "profile_verify_challenge")
 
 
 @receiver_bp.route("/api/receiver/enroll/delete", methods=["POST"])
@@ -381,6 +563,7 @@ def enroll_delete_template():
     session.pop("bio_change_pwd_ok", None)
     session.pop("bio_change_eye_ok", None)
     enrollment_buffers.pop(g.current_user.id, None)
+    enrollment_poses.pop(g.current_user.id, None)
     enroll_liveness_trackers.pop(g.current_user.id, None)
     return jsonify({"success": True, "message": "Enrolled biometric template deleted."})
 
@@ -390,6 +573,7 @@ def enroll_delete_template():
 def enroll_reset_buffer():
     uid = g.current_user.id
     enrollment_buffers[uid] = []
+    enrollment_poses[uid] = set()
     get_enroll_liveness_tracker(uid).reset(challenge_type="BLINK")
     return jsonify({"success": True, "message": "Enrollment capture buffer reset."})
 
@@ -405,15 +589,20 @@ def enroll_frame():
         }), 403
 
     data = request.get_json(silent=True) or {}
-    raw_frames = _extract_frames_from_request(data, max_batch=5)
+    raw_frames = _extract_frames_from_request(data, max_batch=6)
     if not raw_frames:
         return jsonify({"success": False, "error": "No camera frame provided"}), 400
 
+    mirrored = bool(data.get("mirrored", False))
+    pose_label = (data.get("pose") or "STRAIGHT").upper()
     tracker = get_enroll_liveness_tracker(uid)
     buf = enrollment_buffers.setdefault(uid, [])
+    poses_done = enrollment_poses.setdefault(uid, set())
     last_quality_error = None
     last_ear = 0.0
     last_liveness = None
+    last_pose = {}
+    last_ratio = 0.25
     valid_count = 0
 
     for frame_b64 in raw_frames:
@@ -427,6 +616,8 @@ def enroll_frame():
             continue
 
         try:
+            if mirrored:
+                img_bgr = cv2.flip(img_bgr, 1)
             detection = eye_detector.detect_and_crop_eyes(img_bgr)
         except QualityError as qe:
             last_quality_error = str(qe)
@@ -440,14 +631,22 @@ def enroll_frame():
 
         valid_count += 1
         last_ear = float(detection["ear"])
+        last_pose = detection.get("head_pose") or {}
+        last_ratio = float(detection.get("interocular_ratio", 0.25))
         if len(raw_frames) > 1 and tracker.state == "BLINKING" and last_ear >= tracker.EAR_OPEN_THRESHOLD:
             time.sleep(0.055)
         last_liveness = tracker.update(last_ear, detection["left_eye"])
 
-        # Only add clear open-eye frames to the enrollment centroid (avoid blurring/lid closure contamination)
-        if len(buf) < ENROLL_TARGET_FRAMES and last_ear >= 0.21:
-            emb = BiometricFeatureExtractor.extract_embedding(detection["left_eye"], detection["right_eye"])
+        # Add open-eye frames only; reject near-duplicate SFace frames to ensure varied prototypes
+        if len(buf) < ENROLL_TARGET_FRAMES and last_ear >= 0.19:
+            emb = BiometricFeatureExtractor.extract_from_detection(detection)
+            is_real_face = detection.get("aligned_face") is not None
+            if is_real_face and len(buf) > 0:
+                max_sim = max(float(np.dot(emb, prev)) for prev in buf)
+                if max_sim > 0.988:
+                    continue
             buf.append(emb)
+            poses_done.add(pose_label)
 
     if valid_count == 0:
         return jsonify({
@@ -456,11 +655,15 @@ def enroll_frame():
             "message": last_quality_error or "Low quality frame. Hold steady in good lighting.",
         }), 422
 
+    distance_hint = "move_closer" if last_ratio < 0.13 else ("move_farther" if last_ratio > 0.44 else "ok")
     return jsonify({
         "success": True,
         "captured": len(buf),
         "target": ENROLL_TARGET_FRAMES,
+        "poses_done": sorted(poses_done),
         "ear": round(last_ear, 3),
+        "head_pose": last_pose,
+        "distance_hint": distance_hint,
         "liveness_passed": bool(last_liveness["liveness_passed"]) if last_liveness else tracker.is_passed,
         "liveness_prompt": last_liveness["prompt"] if last_liveness else "Blink naturally once.",
         "message": f"Frame {len(buf)}/{ENROLL_TARGET_FRAMES} captured! {last_liveness['prompt'] if last_liveness else ''}",
@@ -481,7 +684,7 @@ def enroll_complete():
     if len(embeddings) < ENROLL_MIN_FRAMES:
         return jsonify({
             "success": False,
-            "error": f"Insufficient frames ({len(embeddings)}/{ENROLL_MIN_FRAMES} required). Keep scanning.",
+            "error": f"Insufficient varied frames ({len(embeddings)}/{ENROLL_MIN_FRAMES} required). Keep scanning.",
         }), 400
 
     tracker = get_enroll_liveness_tracker(uid)
@@ -492,10 +695,22 @@ def enroll_complete():
             "error": "Blink liveness check not yet completed during enrollment. Please blink naturally and continue.",
         }), 400
 
-    centroid = BiometricMatcher.aggregate_enrollment(embeddings)
-    BiometricMatcher.save_enrolled_template(uid, centroid, sample_count=len(embeddings))
+    prototypes = BiometricMatcher.aggregate_enrollment(embeddings)
+    dup_check = BiometricMatcher.check_duplicate_enrollment(exclude_user_id=uid, candidate_prototypes=prototypes)
+    if dup_check.get("duplicate"):
+        enrollment_buffers.pop(uid, None)
+        enrollment_poses.pop(uid, None)
+        enroll_liveness_trackers.pop(uid, None)
+        return jsonify({
+            "success": False,
+            "duplicate_identity": True,
+            "error": dup_check["message"],
+        }), 409
+
+    BiometricMatcher.save_enrolled_template(uid, prototypes, sample_count=len(embeddings))
 
     enrollment_buffers.pop(uid, None)
+    enrollment_poses.pop(uid, None)
     enroll_liveness_trackers.pop(uid, None)
     profile_verify_trackers.pop(uid, None)
     session.pop("bio_change_pwd_ok", None)
@@ -504,7 +719,8 @@ def enroll_complete():
     return jsonify({
         "success": True,
         "samples_enrolled": len(embeddings),
-        "message": "Eye biometric profile enrolled and encrypted with AES-256-GCM!",
+        "prototypes_stored": int(prototypes.shape[0]),
+        "message": f"Biometric profile enrolled ({prototypes.shape[0]} prototypes from {len(embeddings)} frames) and encrypted with AES-256-GCM!",
         "redirect_url": url_for("receiver.inbox_page"),
     })
 
@@ -749,9 +965,9 @@ def get_secret_key():
     raw_key = base64.b64decode(key_b64.encode("utf-8"))
     raw_iv = base64.b64decode(iv_b64.encode("utf-8"))
 
-    # Initialize fresh blink tracker for Step 4 eye verification
+    # Initialize fresh random liveness challenge + tracker for Step 4 verification
     tracker = get_liveness_tracker(f"{uid}:{transfer_id}")
-    tracker.reset(challenge_type="BLINK")
+    ch = _issue_session_challenge("verify_challenge", tracker)
 
     log_audit(
         step="KEY_REVEAL",
@@ -770,6 +986,9 @@ def get_secret_key():
         "key_base64": key_b64,
         "iv_base64": iv_b64,
         "auto_hide_seconds": 30,
+        "challenge_id": ch["id"],
+        "challenge_type": ch["type"],
+        "challenge_prompt": ch["prompt"],
         "next_step": ReceiverState.EYE_VERIFIED.value,
     })
 
@@ -789,116 +1008,7 @@ def eye_verify_frame():
         return jsonify({"success": False, "error": sme.message}), sme.status_code
 
     transfer_id = ReceiverStateMachine.get_current_transfer_id()
-    data = request.get_json(silent=True) or {}
-    raw_frames = _extract_frames_from_request(data, max_batch=4)
-    if not raw_frames:
-        return jsonify({"success": False, "error": "No camera frame provided"}), 400
-
-    tracker = get_liveness_tracker(f"{uid}:{transfer_id}")
-    passed_open = []
-    last_quality_error = None
-    last_ear = 0.0
-    last_liveness = None
-    valid_count = 0
-
-    for frame_b64 in raw_frames:
-        try:
-            img_bgr = decode_base64_image(frame_b64)
-            if img_bgr is None:
-                raise ValueError("Empty decoded image")
-        except Exception:
-            if len(raw_frames) == 1:
-                return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
-            continue
-
-        try:
-            detection = eye_detector.detect_and_crop_eyes(img_bgr)
-        except QualityError as qe:
-            last_quality_error = str(qe)
-            continue
-        except Exception:
-            current_app.logger.exception("Biometric verification frame detection error")
-            return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
-        finally:
-            img_bgr = None
-            del img_bgr
-
-        valid_count += 1
-        last_ear = float(detection["ear"])
-        if len(raw_frames) > 1 and tracker.state == "BLINKING" and last_ear >= tracker.EAR_OPEN_THRESHOLD:
-            time.sleep(0.055)
-        last_liveness = tracker.update(last_ear, detection["left_eye"])
-        if last_liveness["liveness_passed"] and last_ear >= 0.235:
-            passed_open.append(detection)
-
-    if valid_count == 0:
-        return jsonify({
-            "success": False,
-            "quality_error": True,
-            "message": last_quality_error or "Low quality frame. Hold steady in good lighting.",
-        }), 422
-
-    if not last_liveness or not last_liveness["liveness_passed"]:
-        return jsonify({
-            "success": False,
-            "liveness_pending": True,
-            "ear": round(last_ear, 3),
-            "state": last_liveness["state"] if last_liveness else tracker.state,
-            "prompt": last_liveness["prompt"] if last_liveness else "Blink naturally once to verify.",
-            "message": last_liveness["prompt"] if last_liveness else "Blink naturally once to verify.",
-        })
-
-    if not passed_open:
-        return jsonify({
-            "success": False,
-            "liveness_pending": True,
-            "ear": round(last_ear, 3),
-            "state": "SETTLING",
-            "prompt": "Blink confirmed! Keep eyes steady and wide open...",
-            "message": "Blink confirmed! Keep eyes steady and wide open...",
-        })
-
-    embs = [
-        BiometricFeatureExtractor.extract_embedding(det["left_eye"], det["right_eye"])
-        for det in passed_open[-2:]
-    ]
-    query_emb = np.mean(embs, axis=0)
-    query_emb = (query_emb / (np.linalg.norm(query_emb) + 1e-10)).astype(np.float32)
-
-    match_result = BiometricMatcher.verify_live_scan(
-        user_id=uid,
-        query_embedding=query_emb,
-        transfer_id=transfer_id,
-    )
-
-    if match_result.get("unauthorized"):
-        return jsonify({"success": False, "error": match_result["message"]}), 403
-
-    if match_result["match"]:
-        ReceiverStateMachine.transition_to(ReceiverState.EYE_VERIFIED, user_id=uid, transfer_id=transfer_id)
-        return jsonify({
-            "success": True,
-            "match": True,
-            "similarity": match_result["similarity"],
-            "distance": match_result["distance"],
-            "threshold": match_result["threshold"],
-            "message": match_result["message"],
-            "next_step": ReceiverState.DATA_VIEW.value,
-        })
-
-    if not match_result.get("locked"):
-        tracker.reset(challenge_type="BLINK")
-
-    return jsonify({
-        "success": False,
-        "match": False,
-        "locked": match_result.get("locked", False),
-        "similarity": match_result.get("similarity", 0.0),
-        "distance": match_result.get("distance", 1.0),
-        "threshold": match_result.get("threshold", 0.90),
-        "attempts_left": match_result.get("attempts_left", 0),
-        "message": match_result["message"],
-    }), (423 if match_result.get("locked") else 401)
+    return _handle_verification_request(uid, transfer_id, get_liveness_tracker(f"{uid}:{transfer_id}"), "verify_challenge")
 
 
 def _decrypt_transfer_package(transfer: Transfer) -> tuple[str, str, int, bytes, float]:
@@ -1095,3 +1205,143 @@ def download_decrypted_file(transfer_id):
         return "Session expired", 403
     finally:
         db.close()
+
+
+# ==========================================
+# DEV-ONLY BIOMETRIC DEBUG PAGE (BIOMETRIC_DEBUG=1)
+# ==========================================
+def _is_biometric_debug_enabled() -> bool:
+    return os.getenv("BIOMETRIC_DEBUG", "0") == "1"
+
+
+@receiver_bp.route("/receiver/debug", methods=["GET"])
+@role_required("receiver")
+def biometric_debug_page():
+    if not _is_biometric_debug_enabled():
+        return render_template("404.html", error_message="Requested resource was not found."), 404
+    debug_session_state.pop(g.current_user.id, None)
+    return render_template("biometric_debug.html", is_enrolled=g.is_biometric_enrolled)
+
+
+@receiver_bp.route("/api/receiver/debug/inspect", methods=["POST"])
+@role_required("receiver")
+def biometric_debug_inspect():
+    if not _is_biometric_debug_enabled():
+        return jsonify({"error": "Requested resource was not found."}), 404
+
+    t0 = time.perf_counter()
+    uid = g.current_user.id
+    data = request.get_json(silent=True) or {}
+    frame_b64 = data.get("frame")
+    if not frame_b64:
+        return jsonify({"success": False, "error": "No camera frame provided"}), 400
+
+    try:
+        img_bgr = decode_base64_image(frame_b64)
+        if img_bgr is None:
+            raise ValueError("Empty decoded image")
+    except Exception:
+        return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
+
+    now = time.time()
+    state = debug_session_state.setdefault(uid, {
+        "last_ts": None,
+        "fps_samples": [],
+        "open_ears": [],
+        "tracker": LivenessTracker(),
+    })
+    if data.get("reset"):
+        state["tracker"].reset()
+        state["open_ears"].clear()
+        state["fps_samples"].clear()
+        state["last_ts"] = None
+
+    fps = 0.0
+    if state["last_ts"] is not None and now > state["last_ts"]:
+        inst_fps = 1.0 / max(1e-3, now - state["last_ts"])
+        state["fps_samples"].append(inst_fps)
+        if len(state["fps_samples"]) > 20:
+            state["fps_samples"].pop(0)
+        fps = float(np.median(state["fps_samples"]))
+    state["last_ts"] = now
+
+    lap_var, brightness = eye_detector.measure_quality_metrics(img_bgr)
+    h, w = img_bgr.shape[:2]
+
+    try:
+        det = eye_detector.detect_and_crop_eyes(img_bgr)
+        face_found = True
+        quality_ok = True
+        quality_msg = "OK"
+    except QualityError as qe:
+        return jsonify({
+            "success": True,
+            "face_found": False,
+            "quality_ok": False,
+            "quality_message": str(qe),
+            "brightness": round(brightness, 1),
+            "sharpness": round(lap_var, 1),
+            "fps": round(fps, 2),
+            "frame_size": [w, h],
+            "mirror_preview": True,
+            "uploaded_mirrored": False,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        })
+    finally:
+        img_bgr = None
+        del img_bgr
+
+    avg_ear = float(det["ear"])
+    if avg_ear >= 0.20:
+        state["open_ears"].append(avg_ear)
+        if len(state["open_ears"]) > 30:
+            state["open_ears"].pop(0)
+    ear_baseline = float(np.median(state["open_ears"])) if state["open_ears"] else avg_ear
+    liveness = state["tracker"].update(avg_ear, det["left_eye"])
+
+    sim_score = None
+    threshold = BiometricMatcher.get_threshold()
+    if g.is_biometric_enrolled:
+        db = SessionLocal()
+        try:
+            tmpl = db.query(BiometricTemplate).filter(BiometricTemplate.user_id == uid).first()
+            if tmpl:
+                try:
+                    stored = BiometricFeatureExtractor.decrypt_prototypes(
+                        tmpl.encrypted_template, tmpl.nonce, user_id=uid
+                    )
+                    q_emb = BiometricFeatureExtractor.extract_from_detection(det)
+                    sim_score = round(
+                        BiometricMatcher.score_against_prototypes(stored, [q_emb])["agg_score"], 4
+                    )
+                except Exception:
+                    sim_score = None
+        finally:
+            db.close()
+
+    return jsonify({
+        "success": True,
+        "face_found": face_found,
+        "method": det.get("method"),
+        "quality_ok": quality_ok,
+        "quality_message": quality_msg,
+        "left_eye_pts": det.get("left_eye_pts", []),
+        "right_eye_pts": det.get("right_eye_pts", []),
+        "left_ear": round(float(det.get("left_ear", avg_ear)), 3),
+        "right_ear": round(float(det.get("right_ear", avg_ear)), 3),
+        "avg_ear": round(avg_ear, 3),
+        "ear_baseline": round(ear_baseline, 3),
+        "blink_state": liveness["state"],
+        "liveness_passed": liveness["liveness_passed"],
+        "fps": round(fps, 2),
+        "brightness": det.get("brightness", round(brightness, 1)),
+        "sharpness": det.get("sharpness", round(lap_var, 1)),
+        "head_pose": det.get("head_pose", {}),
+        "interocular_px": det.get("interocular_px", 0.0),
+        "similarity": sim_score,
+        "threshold": threshold,
+        "frame_size": [w, h],
+        "mirror_preview": True,
+        "uploaded_mirrored": False,
+        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    })

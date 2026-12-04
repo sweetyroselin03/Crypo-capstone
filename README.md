@@ -3,7 +3,7 @@
 An enterprise-style, multi-factor zero-trust cryptographic file exchange web application built with Flask, SQLAlchemy, cryptography/PyCryptodome, and OpenCV/MediaPipe biometrics.
 
 1. **Strict Role-Based Access Control (Sender vs. Receiver)** ensures senders can never decrypt or view transferred files, and receivers can only open transfers addressed to their account.
-2. **One-Time Receiver Eye Enrollment (`My Eye Profile`)** captures 20 quality frames + blink liveness once per receiver account, encrypts the template at rest (AES-256-GCM), and requires password + existing eye verification to change or delete.
+2. **One-Time Guided Receiver Biometric Enrollment (`My Eye Profile`)** warms up the camera for 1 second, guides the receiver through 5 head poses (straight, left, right, up, down) plus a closer distance + natural blink (`18` varied frames, deduplicated), clusters `5–8` `128-D` SFace prototypes encrypted at rest (AES-256-GCM bound to `user_id`), and blocks duplicate registrations across accounts. Changing or deleting requires both login password and live verification against the current template.
 3. **Any-File Authenticated Encryption (AES-128-CBC & Blowfish-CBC + HMAC-SHA256)** encrypts raw bytes of any file type (PDF, PNG, DOCX, ZIP, TXT, CSV, XLSX, etc.) alongside authenticated filename, MIME, and size metadata.
 4. **Password-Derived Recipient-Bound Key Wrapping (PBKDF2-HMAC-SHA256 + AES-256-GCM)** seals keys, IVs, and recipient identity inside the QR envelope.
 5. **Server-Enforced 5-Step Receiver Flow (`LOGGED_IN -> TRANSFER_SELECTED -> PASSWORD_OK -> KEY_SHOWN -> EYE_VERIFIED -> DATA_VIEW`)** with 15-minute lockouts on 5 wrong passwords or 3 wrong eye scans.
@@ -50,7 +50,9 @@ The application will be available at **`http://127.0.0.1:5000`**.
 - `DEMO_MODE`: Set to `1` to seed one demo `sender` and one demo `receiver` when the `users` table is empty (reads `DEMO_SENDER_PASSWORD` and `DEMO_RECEIVER_PASSWORD` from env vars; never uses hard-coded passwords).
 - `PORT`: Server listening port (defaults to `5000`).
 - `FLASK_DEBUG`: Set to `1` only for local debugging (defaults to `0`).
-- `SESSION_COOKIE_SECURE`: Set to `1` when serving behind HTTPS (defaults to `1` in production).
+- `BIOMETRIC_THRESHOLD`: Cosine similarity threshold for SFace 1:1 face verification (default `0.48`; calibrate with `scripts/biometric_eval.py`).
+- `BIOMETRIC_DEBUG`: Set to `1` only in local development to enable `/receiver/debug` telemetry and the live similarity meter (defaults to `0`, returning `404` otherwise).
+- `BIOMETRIC_HIGH_SECURITY`: Set to `1` to exclude single-blink challenges and require double-blink or head-turn prompts.
 
 ---
 
@@ -82,7 +84,7 @@ $$\text{LOGGED\_IN} \longrightarrow \text{TRANSFER\_SELECTED} \longrightarrow \t
 | **1. Inbox / QR** | `TRANSFER_SELECTED` | Selects transfer from Inbox or scans recipient-bound QR token. | HTTP 403 Forbidden |
 | **2. Password** | `PASSWORD_OK` | Unwraps key/IV via PBKDF2 + AES-256-GCM. 5 failures lock transfer 15 min. | HTTP 403 / 423 |
 | **3. Secret Key** | `KEY_SHOWN` | Displays masked key & IV with Reveal toggle and 30s auto-hide countdown. | HTTP 403 Forbidden |
-| **4. Eye Verify** | `EYE_VERIFIED` | Live webcam blink liveness + cosine similarity $\ge 0.90$ vs enrolled template. 3 failures lock 15 min. | HTTP 403 / 423 |
+| **4. Biometric Verify** | `EYE_VERIFIED` | Client 30 FPS MediaPipe Tasks Vision (`@mediapipe/tasks-vision` bundled locally) + server burst re-verification (`YuNet` + `SFace` 128-D multi-prototype match $\ge \text{BIOMETRIC\_THRESHOLD}$ + random blink/turn challenge). 3 failed attempts lock 15 min. | HTTP 403 / 423 |
 | **5. View & Download** | `DATA_VIEW` | Verifies HMAC-SHA256, decrypts in memory, renders safe preview (image/PDF/text/XLSX table; HTML & SVG strictly download-only), serves attachment download. | HTTP 403 Forbidden |
 
 ---
@@ -96,7 +98,31 @@ $$\text{LOGGED\_IN} \longrightarrow \text{TRANSFER\_SELECTED} \longrightarrow \t
 
 ---
 
-## 5. Automated Testing
+## 5. Biometric Pipeline, Guided Enrollment, Calibration & Debugging
+
+### How Enrollment and Verification Work
+- **Browser Liveness (30 FPS, Zero CDN):** `static/js/biometric_client.js` loads bundled `@mediapipe/tasks-vision` WASM + `face_landmarker.task` directly from the app server, warms up camera exposure for `1.0 s`, calibrates a per-session open-eye EAR baseline over `~0.9 s`, detects natural blinks (`< 75%` baseline + `>= 88%` recovery) or head turns (`TURN_LEFT` / `TURN_RIGHT`), and uploads an `8–12` un-mirrored frame burst (`480px` wide JPEG) to `/api/receiver/eye-verify-frame`.
+- **Server Re-Check & Matching:** `routes/receiver.py` never trusts client-side EAR, blink flags, or similarity scores. The server re-runs MediaPipe landmarks, 3-frame EAR smoothing, per-session baseline calibration, static/moire replay sanity checks, `cv2.FaceDetectorYN` (YuNet) + `cv2.FaceRecognizerSF` (SFace) 112×112 LAB-luminance aligned embeddings (`biometric/models/download_models.py`), and scores `6–10` open frontal frames via median/trimmed-mean against the logged-in user's AES-256-GCM encrypted `5–8` prototypes.
+- **Liveness Security Note:** Random challenges (`BLINK_ONCE`, `BLINK_TWICE`, `TURN_LEFT`, `TURN_RIGHT`), micro-motion checks, and 2D-FFT moire sanity checks defeat printed photos and static loops, though a high-resolution video replayed on an external screen can still evade RGB webcam liveness without dedicated depth/IR hardware.
+
+### How to Enroll Well
+1. Face a steady **front light source** (avoid sitting with a bright window behind you).
+2. Center your face inside the oval guide at **40–60 cm** distance (`Distance: Good`).
+3. Wait through the 1-second warm-up, then smoothly hold each guided pose (**Straight -> Left -> Right -> Up -> Down -> Closer + natural Blink**).
+
+### Threshold Calibration (`scripts/biometric_eval.py`)
+Collect at least **5 people × 3 sessions each** (different lighting, times of day, with & without glasses) into `people/<person_id>/<session_id>/*.jpg|png|mp4`, then run:
+```bash
+python scripts/biometric_eval.py --dataset people
+```
+The script reports genuine/impostor distributions, FAR/FRR at every threshold, Equal Error Rate (EER), and the recommended `BIOMETRIC_THRESHOLD` targeting `FAR <= 0.1%`. Set the chosen value in Render / `.env` as `BIOMETRIC_THRESHOLD`.
+
+### Dev-Only Biometric Debug Page (`BIOMETRIC_DEBUG=1`)
+For local diagnosis only, set `BIOMETRIC_DEBUG=1` before running `python app.py` (keep `BIOMETRIC_DEBUG=0` in production; otherwise `/receiver/debug` returns `404`). Log in as a receiver and visit **`/receiver/debug`** to inspect live face detection, landmark overlays, per-eye EAR, adaptive baseline, server FPS/RTT, brightness/sharpness, head pose (`yaw/pitch/roll`), and 1:1 similarity against your enrolled template.
+
+---
+
+## 6. Automated Testing
 
 Run the full suite (cryptography, state machine, biometrics, security, routes, and error pages):
 
@@ -106,7 +132,7 @@ python run_all_tests.py
 
 ---
 
-## 6. Deploy (Render Backend + Vercel Front-Door Proxy)
+## 7. Deploy (Render Backend + Vercel Front-Door Proxy)
 
 Because this full-stack Python Flask application bundles MediaPipe + OpenCV (>250 MB serverless bundle limit) and relies on stateful biometric buffers + SQLite storage, **Render** hosts the real Flask/Gunicorn backend (`https://crypo-capstone.onrender.com`) while **Vercel** (`frontend/vercel.json`) acts as a clean zero-build single-origin HTTPS reverse proxy.
 
@@ -139,6 +165,8 @@ Because this full-stack Python Flask application bundles MediaPipe + OpenCV (>25
 | `FLASK_ENV` | Recommended | `production` |
 | `FLASK_DEBUG` | Recommended | `0` |
 | `SESSION_COOKIE_SECURE` | Recommended | `1` (defaults to `1` in production; both Vercel and Render serve HTTPS) |
+| `BIOMETRIC_THRESHOLD` | Recommended | Calibrated SFace cosine similarity threshold (default `0.48`). Set from `scripts/biometric_eval.py`. |
+| `BIOMETRIC_DEBUG` | Optional | Set `0` in production (returns `404` for `/receiver/debug` and hides similarity meter). |
 | `DATA_DIR` | Optional (Persistence) | Path to mounted Render Persistent Disk (e.g., `/var/data`) for encrypted `.enc` and QR files (defaults to `./data`). |
 
 ### Reading Logs & Optional Keep-Alive

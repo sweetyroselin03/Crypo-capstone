@@ -85,6 +85,11 @@
                             <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                             <span>My Eye Profile</span>
                         </a>
+                        {% if biometric_debug %}
+                        <a href="/receiver/debug" class="nav-item {% if request.path == '/receiver/debug' %}active{% endif %}">
+                            <span>Bio Debug</span>
+                        </a>
+                        {% endif %}
                     {% endif %}
                     <a href="/comparison" class="nav-item {% if request.path == '/comparison' %}active{% endif %}">
                         <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>

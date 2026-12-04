@@ -48,13 +48,14 @@
                 </form>
 
                 <div id="reauthVerifyBox" style="display: none;">
-                    <p><strong>Step B:</strong> Verify your existing eyes with a natural blink before replacing or deleting your template:</p>
+                    <p><strong>Step B:</strong> Verify your existing template with the live liveness prompt before replacing or deleting it:</p>
                     <div class="biometric-viewport-container" style="margin-top: var(--space-3);">
                         <div class="camera-card">
                             <video id="verifyExistingVideo" playsinline autoplay muted class="camera-stream"></video>
+                            <canvas id="reauthOverlayCanvas" class="biometric-overlay-canvas" aria-hidden="true"></canvas>
                             <canvas id="verifyExistingCanvas" style="display: none;"></canvas>
                             <div class="liveness-indicator" id="reauthLivenessPrompt" aria-live="polite">
-                                <strong>Blink Now:</strong> Confirm your currently enrolled eyes...
+                                <strong>Liveness Check:</strong> Confirm your currently enrolled identity...
                             </div>
                         </div>
                         <div class="enrollment-stats-card">
@@ -74,7 +75,7 @@
         {% else %}
             <div class="security-notice info-notice">
                 <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                <span><strong>Enrollment Tips:</strong> Sit 40–60 cm from your webcam in even front lighting, avoid harsh screen/glasses glare, hold steady, and <strong>blink naturally once</strong> during the {{ target_frames }}-frame scan.</span>
+                <span><strong>Guided Enrollment Tips:</strong> Sit 40–60 cm from your webcam in even front lighting. Follow the 5 guided poses (straight, left, right, up, down) plus closer distance, and <strong>blink naturally once</strong> during the {{ target_frames }}-frame scan.</span>
             </div>
         {% endif %}
     </div>
@@ -92,10 +93,10 @@
         <div class="biometric-viewport-container">
             <div class="camera-card">
                 <video id="enrollVideo" playsinline autoplay muted class="camera-stream"></video>
+                <canvas id="enrollOverlayCanvas" class="biometric-overlay-canvas" aria-hidden="true"></canvas>
                 <canvas id="enrollCanvas" style="display: none;"></canvas>
-                <div class="eye-tracker-guides" aria-hidden="true">
-                    <div class="eye-box">Left Eye</div>
-                    <div class="eye-box">Right Eye</div>
+                <div class="liveness-indicator" id="enrollGuideOverlay" aria-live="polite">
+                    Click Start Guided Enrollment and center your face inside the oval.
                 </div>
             </div>
 
@@ -115,19 +116,29 @@
                     </div>
                 </div>
 
+                <div class="pose-checklist" id="enrollPoseChecklist" aria-label="Guided enrollment poses">
+                    <span class="pose-pill" data-pose="STRAIGHT">1. Straight</span>
+                    <span class="pose-pill" data-pose="LEFT">2. Left</span>
+                    <span class="pose-pill" data-pose="RIGHT">3. Right</span>
+                    <span class="pose-pill" data-pose="UP">4. Up</span>
+                    <span class="pose-pill" data-pose="DOWN">5. Down</span>
+                    <span class="pose-pill" data-pose="CLOSER">6. Closer + Blink</span>
+                </div>
+
                 <div class="feedback-card" id="enrollFeedback" aria-live="polite">
                     <svg class="icon icon-sm text-primary" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                    <span>Click Start Eye Enrollment, keep eyes centered, and blink naturally once.</span>
+                    <span>Click Start Guided Enrollment, follow each pose, and blink naturally once.</span>
                 </div>
 
                 <div class="quality-badges" aria-live="polite">
+                    <span class="badge badge-outline" id="distanceBadge">Distance: Ready</span>
                     <span class="badge badge-outline" id="sharpnessBadge">Sharpness: Ready</span>
                     <span class="badge badge-outline" id="lightingBadge">Lighting: Ready</span>
                     <span class="badge badge-primary" id="enrollLivenessInline">Blink Check: Pending</span>
                 </div>
 
                 <div class="enroll-actions">
-                    <button type="button" class="btn btn-primary btn-block" id="startEnrollCaptureBtn">Start Eye Enrollment</button>
+                    <button type="button" class="btn btn-primary btn-block" id="startEnrollCaptureBtn">Start Guided Enrollment</button>
                     <button type="button" class="btn btn-outline btn-block" id="resetEnrollBufferBtn">Reset Capture Buffer</button>
                 </div>
             </div>
@@ -143,5 +154,5 @@
         targetFrames: {{ target_frames }}
     };
 </script>
-<script src="{{ url_for('static', filename='js/receiver_enroll.js') }}"></script>
+<script type="module" src="{{ url_for('static', filename='js/receiver_enroll.js') }}"></script>
 {% endblock %}

@@ -1,7 +1,9 @@
-document.addEventListener('DOMContentLoaded', () => {
+import { LiveChallengeSession } from './biometric_client.js';
+
+function initReceiverPortal() {
     let activeStream = null;
-    let pollingVerify = false;
-    let verifyTimer = null;
+    let challengeSession = null;
+    let currentChallenge = null;
     let countdownInterval = null;
     let lockoutTimerInterval = null;
     let secretKeyData = null;
@@ -116,10 +118,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function stopCamera() {
-        pollingVerify = false;
-        if (verifyTimer) {
-            clearTimeout(verifyTimer);
-            verifyTimer = null;
+        if (challengeSession) {
+            challengeSession.stop();
+            challengeSession = null;
         }
         if (activeStream) {
             activeStream.getTracks().forEach(track => track.stop());
@@ -382,6 +383,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 return;
             }
             secretKeyData = data;
+            if (data.challenge_id && data.challenge_type) {
+                currentChallenge = {
+                    id: data.challenge_id,
+                    type: data.challenge_type,
+                    prompt: data.challenge_prompt
+                };
+            }
             keyCipher.textContent = `${data.cipher}-CBC`;
             isKeyMasked = true;
             revealKeyBtn.disabled = false;
@@ -462,22 +470,47 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // ==========================================
-    // STEP 4: Live Eye Verification Only
+    // STEP 4: Live Biometric Verification Only
     // ==========================================
     const verifyVideo = document.getElementById('verifyVideo');
+    const verifyOverlayCanvas = document.getElementById('verifyOverlayCanvas');
     const verifyCanvas = document.getElementById('verifyCanvas');
     const livenessPrompt = document.getElementById('livenessPrompt');
     const simScoreLabel = document.getElementById('simScoreLabel');
     const simMeterBar = document.getElementById('simMeterBar');
+    const verifyDistanceBadge = document.getElementById('verifyDistanceBadge');
+    const verifyLightingBadge = document.getElementById('verifyLightingBadge');
+    const verifyCountdownBadge = document.getElementById('verifyCountdownBadge');
     const eyeAttemptsLabel = document.getElementById('eyeAttemptsLabel');
     const verifyFeedback = document.getElementById('verifyFeedback');
     const startVerifyBtn = document.getElementById('startVerifyBtn');
 
+    async function ensureChallenge() {
+        if (currentChallenge && currentChallenge.id) return currentChallenge;
+        const res = await fetch('/api/receiver/challenge', {
+            method: 'POST',
+            headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ scope: 'verify' })
+        });
+        const data = await window.parseJsonResponse(res);
+        currentChallenge = {
+            id: data.challenge_id,
+            type: data.challenge_type,
+            prompt: data.prompt
+        };
+        return currentChallenge;
+    }
+
     async function initVerificationStep() {
         await startCamera(verifyVideo);
-        simScoreLabel.textContent = '0.00%';
-        simMeterBar.style.width = '0%';
-        verifyFeedback.textContent = 'Click Start Live Eye Verification and blink naturally when prompted.';
+        if (simScoreLabel) simScoreLabel.textContent = '0.00%';
+        if (simMeterBar) simMeterBar.style.width = '0%';
+        if (verifyCountdownBadge) verifyCountdownBadge.style.display = 'none';
+        const ch = await ensureChallenge().catch(() => null);
+        if (ch && livenessPrompt) {
+            livenessPrompt.innerHTML = `<strong>Prompt:</strong> ${escapeHtml(ch.prompt)}`;
+        }
+        verifyFeedback.textContent = 'Click Start Live Verification and follow the prompt.';
     }
 
     startVerifyBtn.addEventListener('click', async () => {
@@ -485,74 +518,97 @@ document.addEventListener('DOMContentLoaded', () => {
             const ok = await startCamera(verifyVideo);
             if (!ok) return;
         }
+        const ch = await ensureChallenge().catch(() => ({ id: null, type: 'BLINK_ONCE', prompt: 'Blink naturally once.' }));
         startVerifyBtn.disabled = true;
-        startVerifyBtn.innerHTML = ICONS.spinner + '<span>Verifying Biometrics...</span>';
-        pollingVerify = true;
-        verifyLoop();
-    });
+        startVerifyBtn.innerHTML = ICONS.spinner + '<span>Checking Liveness...</span>';
+        verifyFeedback.textContent = ch.prompt;
 
-    async function verifyLoop() {
-        if (!pollingVerify) return;
-        await sendVerifyFrame();
-        if (pollingVerify) {
-            verifyTimer = setTimeout(verifyLoop, 30);
-        }
-    }
-
-    async function sendVerifyFrame() {
-        const frames = await captureVideoBurst(verifyVideo, verifyCanvas, 4, 95);
-        if (!pollingVerify || frames.length === 0) return;
-        try {
-            const res = await fetch('/api/receiver/eye-verify-frame', {
-                method: 'POST',
-                headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
-                body: JSON.stringify({ frames })
-            });
-            const data = await window.parseJsonResponse(res);
-
-            if (data.liveness_pending) {
-                livenessPrompt.innerHTML = `<strong>Blink Now:</strong> ${escapeHtml(data.prompt)}`;
-                verifyFeedback.textContent = data.prompt;
-                return;
-            }
-            if (data.quality_error) {
-                verifyFeedback.textContent = data.message;
-                return;
-            }
-            if (data.similarity !== undefined) {
-                const simPct = Math.round(data.similarity * 100);
-                simScoreLabel.textContent = `${simPct}%`;
-                simMeterBar.style.width = `${Math.max(0, Math.min(100, simPct))}%`;
-            }
-
-            if (data.success && data.match) {
-                pollingVerify = false;
-                livenessPrompt.innerHTML = '<strong>Liveness Verified:</strong> Identity confirmed';
-                verifyFeedback.textContent = data.message;
-                showAlert('Biometric match confirmed. Decrypting file...', 'success');
-                await stopCamera();
-                setTimeout(() => {
-                    setStep(5);
-                    loadDecryptedData();
-                }, 800);
-            } else {
-                if (data.attempts_left !== undefined) {
-                    eyeAttemptsLabel.textContent = `Verification Attempts Left: ${data.attempts_left}`;
+        if (challengeSession) challengeSession.stop();
+        challengeSession = new LiveChallengeSession({
+            videoEl: verifyVideo,
+            capCanvas: verifyCanvas,
+            overlayCanvas: verifyOverlayCanvas,
+            challengeType: ch.type,
+            onStatus: (st) => {
+                livenessPrompt.innerHTML = `<strong>${escapeHtml(ch.prompt)}</strong>`;
+                verifyFeedback.textContent = st.message;
+                if (verifyCountdownBadge) {
+                    if (st.countdown !== undefined) {
+                        verifyCountdownBadge.style.display = 'inline-flex';
+                        verifyCountdownBadge.textContent = `${st.countdown}s`;
+                    } else {
+                        verifyCountdownBadge.style.display = 'none';
+                    }
                 }
-                if (data.locked || res.status === 423) {
-                    pollingVerify = false;
-                    showLockoutScreen(data.message || '3 failed eye verification attempts exceeded. Locked for 15 minutes.');
-                } else {
-                    pollingVerify = false;
-                    verifyFeedback.textContent = data.message || 'Verification failed.';
+                if (verifyDistanceBadge && st.distance) {
+                    verifyDistanceBadge.textContent = `Distance: ${st.distance}`;
+                    verifyDistanceBadge.className = st.distance === 'OK' ? 'badge badge-success' : 'badge badge-warning';
+                }
+                if (verifyLightingBadge && st.lighting) {
+                    verifyLightingBadge.textContent = `Lighting: ${st.lighting}`;
+                    verifyLightingBadge.className = st.lighting === 'OK' ? 'badge badge-success' : 'badge badge-warning';
+                }
+            },
+            onError: (msg) => {
+                if (verifyCountdownBadge) verifyCountdownBadge.style.display = 'none';
+                verifyFeedback.textContent = msg;
+                startVerifyBtn.disabled = false;
+                startVerifyBtn.textContent = 'Retry Live Verification';
+            },
+            onComplete: async (burst) => {
+                if (verifyCountdownBadge) verifyCountdownBadge.style.display = 'none';
+                verifyFeedback.textContent = 'Verifying challenge & 1:1 identity on server...';
+                try {
+                    const res = await fetch('/api/receiver/eye-verify-frame', {
+                        method: 'POST',
+                        headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({
+                            frames: burst.frames,
+                            timestamps: burst.timestamps,
+                            challenge_id: ch.id,
+                            burst: true,
+                            mirrored: false
+                        })
+                    });
+                    const data = await window.parseJsonResponse(res);
+
+                    if (data.similarity !== undefined && simScoreLabel && simMeterBar) {
+                        const simPct = Math.round(data.similarity * 100);
+                        simScoreLabel.textContent = `${simPct}%`;
+                        simMeterBar.style.width = `${Math.max(0, Math.min(100, simPct))}%`;
+                    }
+
+                    if (data.success && data.match) {
+                        livenessPrompt.innerHTML = '<strong>Liveness Verified:</strong> Identity confirmed';
+                        verifyFeedback.textContent = data.message;
+                        showAlert('Biometric match confirmed. Decrypting file...', 'success');
+                        await stopCamera();
+                        setTimeout(() => {
+                            setStep(5);
+                            loadDecryptedData();
+                        }, 700);
+                    } else {
+                        currentChallenge = data.next_challenge || null;
+                        if (data.attempts_left !== undefined) {
+                            eyeAttemptsLabel.textContent = `Verification Attempts Left: ${data.attempts_left}`;
+                        }
+                        if (data.locked || res.status === 423) {
+                            showLockoutScreen(data.message || '3 failed verification attempts exceeded. Locked for 15 minutes.');
+                        } else {
+                            verifyFeedback.textContent = data.message || 'Verification failed.';
+                            startVerifyBtn.disabled = false;
+                            startVerifyBtn.textContent = 'Retry Live Verification';
+                        }
+                    }
+                } catch (err) {
+                    verifyFeedback.textContent = `Verification error: ${err.message}`;
                     startVerifyBtn.disabled = false;
-                    startVerifyBtn.textContent = 'Retry Live Eye Verification';
+                    startVerifyBtn.textContent = 'Retry Live Verification';
                 }
             }
-        } catch (err) {
-            verifyFeedback.textContent = `Verification error: ${err.message}`;
-        }
-    }
+        });
+        await challengeSession.start();
+    });
 
     // ==========================================
     // STEP 5: Safe Preview & Attachment Download
@@ -638,4 +694,10 @@ document.addEventListener('DOMContentLoaded', () => {
             showAlert(`Failed to load decrypted file: ${err.message}`);
         }
     }
-});
+}
+
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initReceiverPortal);
+} else {
+    initReceiverPortal();
+}

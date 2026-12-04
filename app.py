@@ -114,6 +114,7 @@ def inject_template_globals():
         "current_user": getattr(g, "current_user", None),
         "is_biometric_enrolled": getattr(g, "is_biometric_enrolled", False),
         "max_upload_mb": _get_max_upload_mb(),
+        "biometric_debug": os.getenv("BIOMETRIC_DEBUG", "0") == "1",
     }
 
 

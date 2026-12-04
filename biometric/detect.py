@@ -19,14 +19,33 @@ class EyeDetector:
     """
 
     MODEL_PATH = os.path.join(os.path.dirname(__file__), 'models', 'face_landmarker.task')
+    YUNET_PATH = os.path.join(os.path.dirname(__file__), 'models', 'face_detection_yunet_2023mar.onnx')
+    SFACE_PATH = os.path.join(os.path.dirname(__file__), 'models', 'face_recognition_sface_2021dec.onnx')
 
     def __init__(self):
         self._mediapipe_detector = None
         self._mediapipe_initialized = False
+        self._yunet_detector = None
+        self._sface_aligner = None
+        self._yunet_initialized = False
 
         # OpenCV Haar Cascade fallbacks
         self._face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
         self._eye_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_eye.xml')
+
+    def _init_yunet_aligner(self):
+        if self._yunet_initialized:
+            return
+        self._yunet_initialized = True
+        if os.path.exists(self.YUNET_PATH) and os.path.exists(self.SFACE_PATH):
+            try:
+                if hasattr(cv2, "FaceDetectorYN") and hasattr(cv2, "FaceRecognizerSF"):
+                    self._yunet_detector = cv2.FaceDetectorYN.create(self.YUNET_PATH, "", (480, 360), 0.65, 0.3, 5000)
+                    self._sface_aligner = cv2.FaceRecognizerSF.create(self.SFACE_PATH, "")
+            except Exception as e:
+                logger.info("YuNet/SFace aligner initialization note: %s", e)
+                self._yunet_detector = None
+                self._sface_aligner = None
 
     def _init_mediapipe(self):
         if self._mediapipe_initialized:
@@ -83,6 +102,113 @@ class EyeDetector:
         return True, lap_var, brightness
 
     @staticmethod
+    def measure_quality_metrics(image_bgr: np.ndarray) -> tuple[float, float]:
+        """Returns (laplacian_var, brightness) without raising."""
+        if image_bgr is None or image_bgr.size == 0:
+            return 0.0, 0.0
+        gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if len(image_bgr.shape) == 3 else image_bgr
+        brightness = float(np.mean(gray))
+        full_lap = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        h, w = gray.shape[:2]
+        if h >= 40 and w >= 40:
+            center_roi = gray[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4]
+            center_lap = float(cv2.Laplacian(center_roi, cv2.CV_64F).var())
+            upper_roi = gray[h // 8 : (5 * h) // 8, w // 3 : (2 * w) // 3]
+            upper_lap = float(cv2.Laplacian(upper_roi, cv2.CV_64F).var())
+            lap_var = max(full_lap, center_lap, upper_lap)
+        else:
+            lap_var = full_lap
+        return lap_var, brightness
+
+    @staticmethod
+    def estimate_head_pose(landmarks, w: int, h: int) -> dict:
+        """
+        Estimates intuitive yaw/pitch/roll in degrees from MediaPipe landmarks:
+        - yaw_deg: + when user turns left (nose shifts toward landmark 263), - when user turns right.
+        - pitch_deg: + when user tilts chin up, - when user tilts chin down.
+        - roll_deg: eye-line tilt in image plane.
+        """
+        try:
+            lx = float(landmarks[33].x)
+            ly = float(landmarks[33].y)
+            rx = float(landmarks[263].x)
+            ry = float(landmarks[263].y)
+            nx = float(landmarks[1].x)
+            ny = float(landmarks[1].y)
+            fore_y = float(landmarks[10].y)
+            chin_y = float(landmarks[152].y)
+
+            eye_mid_x = 0.5 * (lx + rx)
+            eye_mid_y = 0.5 * (ly + ry)
+            eye_span = max(1e-5, abs(rx - lx))
+            face_h = max(1e-5, abs(chin_y - fore_y))
+
+            yaw_deg = ((nx - eye_mid_x) / eye_span) * 90.0
+            pitch_deg = (0.21 - ((ny - eye_mid_y) / face_h)) * 130.0
+            roll_deg = float(np.degrees(np.arctan2((ry - ly) * h, (rx - lx) * w)))
+            return {
+                "pitch_deg": round(float(pitch_deg), 1),
+                "yaw_deg": round(float(yaw_deg), 1),
+                "roll_deg": round(float(roll_deg), 1),
+            }
+        except Exception:
+            return {"yaw_deg": 0.0, "pitch_deg": 0.0, "roll_deg": 0.0}
+
+    @staticmethod
+    def normalize_luminance_lab(face_bgr: np.ndarray) -> np.ndarray:
+        """Applies CLAHE to LAB L (luminance) channel only, preserving chrominance and identity features."""
+        if face_bgr is None or face_bgr.size == 0:
+            return face_bgr
+        clahe = getattr(EyeDetector, "_clahe", None)
+        if clahe is None:
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+            EyeDetector._clahe = clahe
+        lab = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB)
+        l_chan, a_chan, b_chan = cv2.split(lab)
+        l_eq = clahe.apply(l_chan)
+        return cv2.cvtColor(cv2.merge([l_eq, a_chan, b_chan]), cv2.COLOR_LAB2BGR)
+
+    def align_face_for_embedding(self, image_bgr: np.ndarray, landmarks=None) -> np.ndarray | None:
+        """
+        Produces consistent 112x112 YuNet + SFace aligned color face crop with LAB-L CLAHE.
+        Falls back to MediaPipe 5-point synthesis if YuNet misses an extreme enrollment pose.
+        """
+        self._init_yunet_aligner()
+        if self._yunet_detector is None or self._sface_aligner is None:
+            return None
+        h, w = image_bgr.shape[:2]
+        self._yunet_detector.setInputSize((w, h))
+        _, faces = self._yunet_detector.detect(image_bgr)
+        face_row = None
+        if faces is not None and len(faces) > 0:
+            # Prefer largest highest-confidence face
+            face_row = sorted(faces, key=lambda r: float(r[2] * r[3]) * float(r[14]), reverse=True)[0]
+        elif landmarks is not None:
+            try:
+                xs = [lm.x * w for lm in landmarks]
+                ys = [lm.y * h for lm in landmarks]
+                x1, y1 = max(0.0, min(xs)), max(0.0, min(ys))
+                x2, y2 = min(float(w), max(xs)), min(float(h), max(ys))
+                re_x = (landmarks[33].x + landmarks[133].x) * 0.5 * w
+                re_y = (landmarks[33].y + landmarks[133].y) * 0.5 * h
+                le_x = (landmarks[362].x + landmarks[263].x) * 0.5 * w
+                le_y = (landmarks[362].y + landmarks[263].y) * 0.5 * h
+                nx, ny = landmarks[1].x * w, landmarks[1].y * h
+                mr_x, mr_y = landmarks[61].x * w, landmarks[61].y * h
+                ml_x, ml_y = landmarks[291].x * w, landmarks[291].y * h
+                face_row = np.array([
+                    x1, y1, max(10.0, x2 - x1), max(10.0, y2 - y1),
+                    re_x, re_y, le_x, le_y, nx, ny, mr_x, mr_y, ml_x, ml_y, 0.99,
+                ], dtype=np.float32)
+            except Exception:
+                face_row = None
+
+        if face_row is None:
+            return None
+        aligned = self._sface_aligner.alignCrop(image_bgr, face_row)
+        return self.normalize_luminance_lab(aligned)
+
+    @staticmethod
     def normalize_eye(eye_crop_bgr: np.ndarray, target_size=(64, 64)) -> np.ndarray:
         """
         Normalizes eye region: Grayscale -> Resize -> CLAHE / Histogram Equalization.
@@ -104,11 +230,14 @@ class EyeDetector:
         equalized = clahe.apply(resized)
         return equalized
 
-    def detect_and_crop_eyes(self, image_bgr: np.ndarray):
+    def detect_and_crop_eyes(self, image_bgr: np.ndarray, mirrored: bool = False):
         """
-        Detects face and eyes, returns normalized left and right eye crops, EAR, and metadata.
+        Detects face and eyes, returns normalized left and right eye crops, aligned 112x112 face,
+        EAR, head pose, and distance/quality telemetry.
         """
-        self.check_quality(image_bgr)
+        if mirrored and image_bgr is not None and image_bgr.size > 0:
+            image_bgr = cv2.flip(image_bgr, 1)
+        _, lap_var, brightness = self.check_quality(image_bgr)
         h, w = image_bgr.shape[:2]
         if w > 480:
             scale = 480.0 / w
@@ -221,16 +350,31 @@ class EyeDetector:
 
                     iris_center_l = to_coords(468).tolist() if len(landmarks) > 468 else [int(lc[0]), int(lc[1])]
                     iris_center_r = to_coords(473).tolist() if len(landmarks) > 473 else [int(rc[0]), int(rc[1])]
+                    left_eye_pts = [[round(float(landmarks[i].x), 4), round(float(landmarks[i].y), 4)] for i in (33, 160, 158, 133, 153, 144)]
+                    right_eye_pts = [[round(float(landmarks[i].x), 4), round(float(landmarks[i].y), 4)] for i in (362, 385, 387, 263, 373, 380)]
+                    head_pose = self.estimate_head_pose(landmarks, w, h)
+                    interocular_px = float(np.linalg.norm(rc - lc))
+                    interocular_ratio = round(interocular_px / max(1.0, float(w)), 3)
+                    aligned_face = self.align_face_for_embedding(image_bgr, landmarks=landmarks)
 
                     return {
                         "success": True,
                         "left_eye": norm_left,
                         "right_eye": norm_right,
+                        "aligned_face": aligned_face,
                         "ear": avg_ear,
                         "left_ear": float(left_ear),
                         "right_ear": float(right_ear),
                         "left_iris": iris_center_l,
                         "right_iris": iris_center_r,
+                        "left_eye_pts": left_eye_pts,
+                        "right_eye_pts": right_eye_pts,
+                        "head_pose": head_pose,
+                        "interocular_px": round(interocular_px, 1),
+                        "interocular_ratio": interocular_ratio,
+                        "sharpness": round(float(lap_var), 1),
+                        "brightness": round(float(brightness), 1),
+                        "aligned_bgr": image_bgr,
                         "method": "mediapipe_mesh"
                     }
                 mp_no_face = True
@@ -269,16 +413,26 @@ class EyeDetector:
 
         norm_left = self.normalize_eye(left_crop)
         norm_right = self.normalize_eye(right_crop)
+        aligned_face = self.align_face_for_embedding(image_bgr, landmarks=None)
 
         return {
             "success": True,
             "left_eye": norm_left,
             "right_eye": norm_right,
+            "aligned_face": aligned_face,
             "ear": avg_ear,
             "left_ear": avg_ear,
             "right_ear": avg_ear,
             "left_iris": [fx + int(fw * 0.3), fy + int(fh * 0.3)],
             "right_iris": [fx + int(fw * 0.7), fy + int(fh * 0.3)],
+            "left_eye_pts": [],
+            "right_eye_pts": [],
+            "head_pose": {"yaw_deg": 0.0, "pitch_deg": 0.0, "roll_deg": 0.0},
+            "interocular_px": round(float(fw) * 0.42, 1),
+            "interocular_ratio": round((float(fw) * 0.42) / max(1.0, float(image_bgr.shape[1])), 3),
+            "sharpness": round(float(lap_var), 1),
+            "brightness": round(float(brightness), 1),
+            "aligned_bgr": image_bgr,
             "method": "opencv_cascade"
         }
 

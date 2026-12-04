@@ -126,7 +126,7 @@ class TestBiometricsModule(unittest.TestCase):
         noisy_a2 = np.clip(eye_a2.astype(int) + np.random.randint(-10, 10, (64, 64)), 0, 255).astype(np.uint8)
         emb_query_same = BiometricFeatureExtractor.extract_embedding(noisy_a1, noisy_a2)
 
-        match_res = BiometricMatcher.verify_live_scan(self.user_id, emb_query_same, transfer_id=self.transfer_id)
+        match_res = BiometricMatcher.verify_live_scan(self.user_id, emb_query_same, transfer_id=self.transfer_id, threshold=0.90)
         self.assertTrue(match_res["match"])
         self.assertGreaterEqual(match_res["similarity"], 0.90)
 
@@ -134,7 +134,7 @@ class TestBiometricsModule(unittest.TestCase):
         eye_b2 = np.random.randint(150, 255, (64, 64), dtype=np.uint8)
         emb_imposter = BiometricFeatureExtractor.extract_embedding(eye_b1, eye_b2)
 
-        imposter_res = BiometricMatcher.verify_live_scan(self.user_id, emb_imposter, transfer_id=self.transfer_id)
+        imposter_res = BiometricMatcher.verify_live_scan(self.user_id, emb_imposter, transfer_id=self.transfer_id, threshold=0.90)
         self.assertFalse(imposter_res["match"])
 
     def test_lockout_after_3_failed_attempts(self):
@@ -190,6 +190,7 @@ class TestBiometricsModule(unittest.TestCase):
             self.user_id,
             BiometricFeatureExtractor.extract_embedding(same_a1, same_a2),
             transfer_id=self.transfer_id,
+            threshold=0.90,
         )
         self.assertTrue(same_res["match"])
 
@@ -199,6 +200,7 @@ class TestBiometricsModule(unittest.TestCase):
             self.user_id,
             BiometricFeatureExtractor.extract_embedding(other_b1, other_b2),
             transfer_id=self.transfer_id,
+            threshold=0.90,
         )
         self.assertFalse(other_res["match"])
         self.assertLess(other_res["similarity"], 0.75)
@@ -328,6 +330,154 @@ class TestBiometricsModule(unittest.TestCase):
             self.assertTrue(r_ok.get_json()["match"])
         finally:
             eye_detector.detect_and_crop_eyes = orig_detect
+
+    def _make_face_dets(self, ears, yaws=None, static_crop=False):
+        dets = []
+        for idx, e in enumerate(ears):
+            crop = np.full((64, 64), 120, dtype=np.uint8) if static_crop else np.full((64, 64), 120 + (idx % 5) * 4, dtype=np.uint8)
+            yaw = yaws[idx] if yaws else 0.0
+            dets.append({
+                "ear": float(e),
+                "left_ear": float(e),
+                "right_ear": float(e),
+                "left_eye": crop,
+                "head_pose": {"yaw_deg": float(yaw), "pitch_deg": 0.0, "roll_deg": 0.0},
+            })
+        return dets
+
+    def test_adaptive_blink_liveness_sequences(self):
+        # Normal blink
+        r_norm = LivenessTracker.evaluate_burst(self._make_face_dets([0.29, 0.28, 0.13, 0.28, 0.29]), "BLINK_ONCE")
+        self.assertTrue(r_norm["liveness_passed"])
+        # Slow blink across 4 closed frames
+        r_slow = LivenessTracker.evaluate_burst(self._make_face_dets([0.29, 0.28, 0.15, 0.13, 0.14, 0.15, 0.28, 0.29]), "BLINK_ONCE")
+        self.assertTrue(r_slow["liveness_passed"])
+        # No blink
+        r_none = LivenessTracker.evaluate_burst(self._make_face_dets([0.29] * 8), "BLINK_ONCE")
+        self.assertFalse(r_none["liveness_passed"])
+        # Noisy brief dip should not count as a blink
+        r_noise = LivenessTracker.evaluate_burst(self._make_face_dets([0.29, 0.29, 0.23, 0.29, 0.29]), "BLINK_ONCE")
+        self.assertFalse(r_noise["liveness_passed"])
+        # Glasses-like low open baseline (0.19 -> 0.11 -> 0.19)
+        r_glass = LivenessTracker.evaluate_burst(self._make_face_dets([0.19, 0.19, 0.11, 0.19, 0.19]), "BLINK_ONCE")
+        self.assertTrue(r_glass["liveness_passed"])
+        self.assertAlmostEqual(r_glass["baseline_ear"], 0.19, places=2)
+        # Blink twice
+        r_two = LivenessTracker.evaluate_burst(self._make_face_dets([0.28, 0.12, 0.28, 0.28, 0.13, 0.28]), "BLINK_TWICE")
+        self.assertTrue(r_two["liveness_passed"])
+        self.assertGreaterEqual(r_two["blinks_detected"], 2)
+        # Head turn challenges
+        r_left = LivenessTracker.evaluate_burst(self._make_face_dets([0.28] * 5, yaws=[0.0, 14.0, 15.0, 2.0, 0.0]), "TURN_LEFT")
+        self.assertTrue(r_left["liveness_passed"])
+        r_right = LivenessTracker.evaluate_burst(self._make_face_dets([0.28] * 5, yaws=[0.0, -14.0, -15.0, -1.0, 0.0]), "TURN_RIGHT")
+        self.assertTrue(r_right["liveness_passed"])
+        # Static frozen photo spoof rejected
+        r_static = LivenessTracker.evaluate_burst(self._make_face_dets([0.29, 0.13, 0.29, 0.29, 0.29], static_crop=True), "BLINK_ONCE")
+        self.assertFalse(r_static["liveness_passed"])
+        self.assertTrue(r_static["replay_check"]["static_spoof"])
+
+    def test_template_binding_and_duplicate_enrollment_guard(self):
+        from cryptography.exceptions import InvalidTag
+        np.random.seed(91)
+        p1 = np.random.randn(6, 128).astype(np.float32)
+        p1 /= np.linalg.norm(p1, axis=1, keepdims=True)
+        blob, nonce = BiometricFeatureExtractor.encrypt_prototypes(p1, user_id=self.user_id)
+        dec = BiometricFeatureExtractor.decrypt_prototypes(blob, nonce, user_id=self.user_id)
+        np.testing.assert_array_almost_equal(p1, dec, decimal=5)
+        with self.assertRaises(InvalidTag):
+            BiometricFeatureExtractor.decrypt_prototypes(blob, nonce, user_id=self.user_id + 999)
+
+        BiometricMatcher.save_enrolled_template(self.user_id, p1, sample_count=18)
+        dup_other = BiometricMatcher.check_duplicate_enrollment(exclude_user_id=self.sender_id, candidate_prototypes=p1)
+        self.assertTrue(dup_other["duplicate"])
+        dup_self = BiometricMatcher.check_duplicate_enrollment(exclude_user_id=self.user_id, candidate_prototypes=p1)
+        self.assertFalse(dup_self["duplicate"])
+
+    def test_real_sface_mirror_consistency_and_debug_and_lockout(self):
+        import base64
+        import re
+        from unittest.mock import patch
+        import cv2
+        from app import app
+        from routes.receiver import liveness_trackers
+        from state_machine import ReceiverStateMachine, ReceiverState
+        from scripts.biometric_eval import _generate_synthetic_people
+
+        people = _generate_synthetic_people(num_people=2, sessions_per_person=2, frames_per_session=4)
+        face_a = people["person_01"]["session_1"][0]
+        face_b = people["person_02"]["session_1"][0]
+
+        det_raw = EyeDetector()
+        d1 = det_raw.detect_and_crop_eyes(face_a, mirrored=False)
+        d2 = det_raw.detect_and_crop_eyes(cv2.flip(face_a, 1), mirrored=True)
+        e1 = BiometricFeatureExtractor.extract_from_detection(d1)
+        e2 = BiometricFeatureExtractor.extract_from_detection(d2)
+        self.assertGreaterEqual(float(np.dot(e1, e2)), 0.95)
+
+        # Quality errors report clear dark and blur messages
+        with self.assertRaises(QualityError) as q_dark:
+            EyeDetector.check_quality(np.zeros((200, 200, 3), dtype=np.uint8))
+        self.assertIn("dark", str(q_dark.exception).lower())
+        with self.assertRaises(QualityError) as q_blur:
+            EyeDetector.check_quality(np.full((200, 200, 3), 120, dtype=np.uint8))
+        self.assertIn("blur", str(q_blur.exception).lower())
+
+        # Enroll face A for bio_receiver, test 1:1 genuine vs imposter & per-attempt lockout & debug gating
+        protos_a = BiometricMatcher.aggregate_enrollment([e1, e2] + [e1] * 4)
+        BiometricMatcher.save_enrolled_template(self.user_id, protos_a, sample_count=18)
+
+        d_b = det_raw.detect_and_crop_eyes(face_b, mirrored=False)
+        e_b = BiometricFeatureExtractor.extract_from_detection(d_b)
+        imp_res = BiometricMatcher.verify_live_burst(self.user_id, [e_b] * 5, transfer_id=self.transfer_id, threshold=0.80)
+        self.assertFalse(imp_res["match"])
+        # Single burst deducted exactly 1 attempt (2 remaining)
+        self.assertEqual(imp_res["attempts_left"], 2)
+
+        gen_res = BiometricMatcher.verify_live_burst(self.user_id, [e1, e2, e1, e2], transfer_id=self.transfer_id)
+        self.assertTrue(gen_res["match"])
+
+        # Debug route returns 404 by default, 200 when BIOMETRIC_DEBUG=1
+        app.config["TESTING"] = True
+        app.config["CSRF_ENABLED"] = True
+        client = app.test_client()
+        csrf = re.search(rb'<meta\s+name="csrf-token"\s+content="([^"]+)"', client.get("/login").data).group(1).decode("utf-8")
+        client.post("/login", data={"csrf_token": csrf, "identifier": "bio_receiver", "password": "BioPass#123"})
+        csrf = re.search(rb'<meta\s+name="csrf-token"\s+content="([^"]+)"', client.get("/receiver/inbox").data).group(1).decode("utf-8")
+
+        with patch.dict("os.environ", {"BIOMETRIC_DEBUG": "0"}, clear=False):
+            self.assertEqual(client.get("/receiver/debug").status_code, 404)
+            self.assertEqual(client.post("/api/receiver/debug/inspect", headers={"X-CSRFToken": csrf}, json={"frame": "x"}).status_code, 404)
+
+        _, jpg = cv2.imencode(".jpg", face_a)
+        face_a_b64 = "data:image/jpeg;base64," + base64.b64encode(jpg.tobytes()).decode("utf-8")
+        with patch.dict("os.environ", {"BIOMETRIC_DEBUG": "1"}, clear=False):
+            self.assertEqual(client.get("/receiver/debug").status_code, 200)
+            dbg_res = client.post("/api/receiver/debug/inspect", headers={"X-CSRFToken": csrf}, json={"frame": face_a_b64})
+            self.assertEqual(dbg_res.status_code, 200)
+            dbg = dbg_res.get_json()
+            self.assertTrue(dbg["face_found"])
+            self.assertIn("ear_baseline", dbg)
+            self.assertIn("head_pose", dbg)
+            self.assertIsNotNone(dbg["similarity"])
+
+        # Real burst without blink (printed photo / no-blink) fails on /api/receiver/eye-verify-frame
+        with client.session_transaction() as sess:
+            sess[ReceiverStateMachine.SESSION_TRANSFER_KEY] = self.transfer_id
+            sess[ReceiverStateMachine.SESSION_STATE_KEY] = ReceiverState.KEY_SHOWN.value
+            sess["verify_challenge"] = {"id": "ch-noblink", "type": "BLINK_ONCE", "prompt": "Blink"}
+        liveness_trackers.pop(f"{self.user_id}:{self.transfer_id}", None)
+        no_blink_burst = []
+        for idx in range(6):
+            jitter = np.clip(face_a.astype(int) + ((idx % 3) - 1) * 4, 0, 255).astype(np.uint8)
+            _, b = cv2.imencode(".jpg", jitter)
+            no_blink_burst.append("data:image/jpeg;base64," + base64.b64encode(b.tobytes()).decode("utf-8"))
+        r_nb = client.post(
+            "/api/receiver/eye-verify-frame",
+            headers={"X-CSRFToken": csrf},
+            json={"frames": no_blink_burst, "challenge_id": "ch-noblink", "burst": True},
+        )
+        self.assertEqual(r_nb.status_code, 400)
+        self.assertTrue(r_nb.get_json().get("liveness_failed"))
 
 
 if __name__ == "__main__":

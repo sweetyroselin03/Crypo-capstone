@@ -25,6 +25,10 @@ services:
         generateValue: true
       - key: BIOMETRIC_SECRET_KEY
         generateValue: true
+      - key: BIOMETRIC_THRESHOLD
+        value: "0.48"
+      - key: BIOMETRIC_DEBUG
+        value: "0"
       # Optional: set DEMO_MODE=1 plus DEMO_SENDER_PASSWORD & DEMO_RECEIVER_PASSWORD in dashboard
       # - key: DEMO_MODE
       #   value: "1"

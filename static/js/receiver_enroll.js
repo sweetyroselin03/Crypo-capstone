@@ -1,35 +1,57 @@
-document.addEventListener('DOMContentLoaded', () => {
-    const cfg = window.ENROLL_CONFIG || { alreadyEnrolled: false, targetFrames: 15 };
+import {
+    getClientFaceLandmarker,
+    analyzeLandmarks,
+    captureRawJpeg,
+    drawGuideOverlay,
+    LiveChallengeSession
+} from './biometric_client.js';
+
+function initEnrollPage() {
+    const cfg = window.ENROLL_CONFIG || { alreadyEnrolled: false, targetFrames: 18 };
     const RING_CIRCUMFERENCE = 163.36;
+
+    const GUIDED_POSES = [
+        { key: 'STRAIGHT', label: '1. Look straight at the camera', minFrames: 3, match: (m) => Math.abs(m.yawDeg) <= 10 && Math.abs(m.pitchDeg) <= 10 },
+        { key: 'LEFT', label: '2. Turn head slightly LEFT', minFrames: 3, match: (m) => m.yawDeg >= 6 },
+        { key: 'RIGHT', label: '3. Turn head slightly RIGHT', minFrames: 3, match: (m) => m.yawDeg <= -6 },
+        { key: 'UP', label: '4. Tilt chin slightly UP', minFrames: 3, match: (m) => m.pitchDeg >= 4.5 },
+        { key: 'DOWN', label: '5. Tilt chin slightly DOWN', minFrames: 3, match: (m) => m.pitchDeg <= -4.5 },
+        { key: 'CLOSER', label: '6. Move slightly CLOSER & blink once', minFrames: 3, match: (m) => m.interocularRatio >= 0.21 }
+    ];
 
     let activeStream = null;
     let pollingEnroll = false;
-    let enrollTimer = null;
-    let pollingVerify = false;
-    let verifyTimer = null;
+    let enrollRafId = null;
+    let verifySession = null;
     let isFinalizing = false;
     let lastCapturedCount = 0;
+    let currentChallenge = null;
 
     const enrollAlert = document.getElementById('enrollAlert');
     const enrollmentCaptureSection = document.getElementById('enrollmentCaptureSection');
     const enrollVideo = document.getElementById('enrollVideo');
+    const enrollOverlayCanvas = document.getElementById('enrollOverlayCanvas');
     const enrollCanvas = document.getElementById('enrollCanvas');
+    const enrollGuideOverlay = document.getElementById('enrollGuideOverlay');
     const enrollProgressRing = document.getElementById('enrollProgressRing');
     const enrollProgressLabel = document.getElementById('enrollProgressLabel');
     const enrollProgressBar = document.getElementById('enrollProgressBar');
     const enrollFeedback = document.getElementById('enrollFeedback');
+    const distanceBadge = document.getElementById('distanceBadge');
     const sharpnessBadge = document.getElementById('sharpnessBadge');
     const lightingBadge = document.getElementById('lightingBadge');
     const livenessEnrollBadge = document.getElementById('livenessEnrollBadge');
     const enrollLivenessInline = document.getElementById('enrollLivenessInline');
     const startEnrollCaptureBtn = document.getElementById('startEnrollCaptureBtn');
     const resetEnrollBufferBtn = document.getElementById('resetEnrollBufferBtn');
+    const posePills = Array.from(document.querySelectorAll('#enrollPoseChecklist .pose-pill'));
 
-    // Re-auth controls (only present when alreadyEnrolled is true)
+    // Re-auth controls
     const reauthPasswordForm = document.getElementById('reauthPasswordForm');
     const reauthPasswordInput = document.getElementById('reauthPasswordInput');
     const reauthVerifyBox = document.getElementById('reauthVerifyBox');
     const verifyExistingVideo = document.getElementById('verifyExistingVideo');
+    const reauthOverlayCanvas = document.getElementById('reauthOverlayCanvas');
     const verifyExistingCanvas = document.getElementById('verifyExistingCanvas');
     const reauthLivenessPrompt = document.getElementById('reauthLivenessPrompt');
     const reauthFeedback = document.getElementById('reauthFeedback');
@@ -48,14 +70,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function stopCamera() {
         pollingEnroll = false;
-        pollingVerify = false;
-        if (enrollTimer) {
-            clearTimeout(enrollTimer);
-            enrollTimer = null;
+        if (enrollRafId) {
+            cancelAnimationFrame(enrollRafId);
+            enrollRafId = null;
         }
-        if (verifyTimer) {
-            clearTimeout(verifyTimer);
-            verifyTimer = null;
+        if (verifySession) {
+            verifySession.stop();
+            verifySession = null;
         }
         if (activeStream) {
             activeStream.getTracks().forEach(t => t.stop());
@@ -76,32 +97,9 @@ document.addEventListener('DOMContentLoaded', () => {
             activeStream = stream;
             return true;
         } catch (err) {
-            showAlert(`Camera permission denied or unavailable: ${err.message}. Grant webcam access to enroll eyes.`, 'danger');
+            showAlert(`Camera permission denied or unavailable: ${err.message}. Grant webcam access to enroll.`, 'danger');
             return false;
         }
-    }
-
-    function captureFrame(videoEl, canvasEl) {
-        if (!videoEl || !videoEl.videoWidth) return null;
-        const maxW = 480;
-        const scale = videoEl.videoWidth > maxW ? (maxW / videoEl.videoWidth) : 1;
-        canvasEl.width = Math.max(1, Math.round(videoEl.videoWidth * scale));
-        canvasEl.height = Math.max(1, Math.round(videoEl.videoHeight * scale));
-        const ctx = canvasEl.getContext('2d');
-        ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
-        return canvasEl.toDataURL('image/jpeg', 0.72);
-    }
-
-    async function captureBurst(videoEl, canvasEl, count = 3, gapMs = 95) {
-        const frames = [];
-        for (let i = 0; i < count; i++) {
-            const f = captureFrame(videoEl, canvasEl);
-            if (f) frames.push(f);
-            if (i < count - 1) {
-                await new Promise(r => setTimeout(r, gapMs));
-            }
-        }
-        return frames;
     }
 
     function updateProgress(captured, target) {
@@ -115,7 +113,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function updateBlinkBadges(passed, promptText) {
+    function updatePosePills(activeKey, doneSet) {
+        posePills.forEach(pill => {
+            const k = pill.getAttribute('data-pose');
+            pill.classList.remove('active', 'done');
+            if (doneSet.has(k)) pill.classList.add('done');
+            else if (k === activeKey) pill.classList.add('active');
+        });
+    }
+
+    function updateBlinkBadges(passed) {
         const cls = passed ? 'badge badge-success' : 'badge badge-warning';
         const txt = passed ? 'Blink Check: Confirmed' : 'Blink Check: Blink Naturally Once';
         if (livenessEnrollBadge) {
@@ -126,8 +133,36 @@ document.addEventListener('DOMContentLoaded', () => {
             enrollLivenessInline.className = cls;
             enrollLivenessInline.textContent = txt;
         }
-        if (promptText && enrollFeedback && !passed && lastCapturedCount >= cfg.targetFrames) {
-            enrollFeedback.textContent = `${lastCapturedCount}/${cfg.targetFrames} frames captured — ${promptText}`;
+    }
+
+    function updateQualityBadges(distanceHint, brightness, sharpOk, sharpMsg) {
+        if (distanceBadge) {
+            if (distanceHint === 'move_closer') {
+                distanceBadge.className = 'badge badge-warning';
+                distanceBadge.textContent = 'Distance: Move Closer';
+            } else if (distanceHint === 'move_farther') {
+                distanceBadge.className = 'badge badge-warning';
+                distanceBadge.textContent = 'Distance: Move Back';
+            } else {
+                distanceBadge.className = 'badge badge-success';
+                distanceBadge.textContent = 'Distance: Good';
+            }
+        }
+        if (lightingBadge) {
+            if (brightness !== undefined && brightness < 30) {
+                lightingBadge.className = 'badge badge-warning';
+                lightingBadge.textContent = 'Lighting: Too Dark';
+            } else if (brightness !== undefined && brightness > 230) {
+                lightingBadge.className = 'badge badge-warning';
+                lightingBadge.textContent = 'Lighting: Glare';
+            } else {
+                lightingBadge.className = 'badge badge-success';
+                lightingBadge.textContent = 'Lighting: Good';
+            }
+        }
+        if (sharpnessBadge) {
+            sharpnessBadge.className = sharpOk ? 'badge badge-success' : 'badge badge-warning';
+            sharpnessBadge.textContent = sharpOk ? 'Sharpness: Good' : (sharpMsg || 'Sharpness: Hold Still');
         }
     }
 
@@ -150,6 +185,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (data.legacy_upgrade) {
                     unlockedManageActions.style.display = 'flex';
                 } else {
+                    currentChallenge = { id: data.challenge_id, type: data.challenge_type, prompt: data.prompt };
+                    reauthLivenessPrompt.innerHTML = `<strong>Prompt:</strong> ${data.prompt}`;
                     reauthVerifyBox.style.display = 'block';
                     await startCamera(verifyExistingVideo);
                 }
@@ -159,59 +196,72 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    async function verifyExistingLoop() {
-        if (!pollingVerify) return;
-        const frames = await captureBurst(verifyExistingVideo, verifyExistingCanvas, 4, 95);
-        if (!pollingVerify) return;
-        if (frames.length > 0) {
-            try {
-                const res = await fetch('/api/receiver/enroll/verify-existing-frame', {
-                    method: 'POST',
-                    headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
-                    body: JSON.stringify({ frames })
-                });
-                const data = await window.parseJsonResponse(res);
-                if (data.liveness_pending) {
-                    reauthLivenessPrompt.innerHTML = `<strong>Blink Now:</strong> ${data.prompt}`;
-                    reauthFeedback.textContent = data.prompt;
-                } else if (data.quality_error) {
-                    reauthFeedback.textContent = data.message;
-                } else if (data.success && data.match) {
-                    pollingVerify = false;
-                    await stopCamera();
-                    reauthFeedback.textContent = data.message;
-                    unlockedManageActions.style.display = 'flex';
-                    showAlert(data.message, 'success');
-                    return;
-                } else {
-                    pollingVerify = false;
-                    startVerifyExistingBtn.disabled = false;
-                    reauthFeedback.textContent = data.message || 'Existing eye scan did not match.';
-                    showAlert(data.message || 'Existing eye scan verification failed.');
-                    return;
-                }
-            } catch (err) {
-                pollingVerify = false;
+    async function launchExistingVerifyChallenge() {
+        if (!activeStream) {
+            const ok = await startCamera(verifyExistingVideo);
+            if (!ok) return;
+        }
+        if (!currentChallenge) {
+            const r = await fetch('/api/receiver/challenge', {
+                method: 'POST',
+                headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ scope: 'profile' })
+            });
+            const ch = await window.parseJsonResponse(r);
+            currentChallenge = { id: ch.challenge_id, type: ch.challenge_type, prompt: ch.prompt };
+        }
+        startVerifyExistingBtn.disabled = true;
+        reauthFeedback.textContent = currentChallenge.prompt;
+        verifySession = new LiveChallengeSession({
+            videoEl: verifyExistingVideo,
+            capCanvas: verifyExistingCanvas,
+            overlayCanvas: reauthOverlayCanvas,
+            challengeType: currentChallenge.type,
+            onStatus: (st) => {
+                reauthLivenessPrompt.innerHTML = `<strong>${currentChallenge.prompt}</strong> (${st.message})`;
+            },
+            onError: (msg) => {
                 startVerifyExistingBtn.disabled = false;
-                showAlert(err.message);
-                return;
+                reauthFeedback.textContent = msg;
+                currentChallenge = null;
+            },
+            onComplete: async (burst) => {
+                reauthFeedback.textContent = 'Verifying your existing identity on server...';
+                try {
+                    const res = await fetch('/api/receiver/enroll/verify-existing-frame', {
+                        method: 'POST',
+                        headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({
+                            frames: burst.frames,
+                            timestamps: burst.timestamps,
+                            challenge_id: currentChallenge.id,
+                            burst: true,
+                            mirrored: false
+                        })
+                    });
+                    const data = await window.parseJsonResponse(res);
+                    if (data.success && data.match) {
+                        await stopCamera();
+                        reauthFeedback.textContent = data.message;
+                        unlockedManageActions.style.display = 'flex';
+                        showAlert(data.message, 'success');
+                    } else {
+                        currentChallenge = data.next_challenge || null;
+                        startVerifyExistingBtn.disabled = false;
+                        reauthFeedback.textContent = data.message || 'Existing eye scan did not match.';
+                        showAlert(data.message || 'Existing eye scan verification failed.');
+                    }
+                } catch (err) {
+                    startVerifyExistingBtn.disabled = false;
+                    showAlert(err.message);
+                }
             }
-        }
-        if (pollingVerify) {
-            verifyTimer = setTimeout(verifyExistingLoop, 30);
-        }
+        });
+        await verifySession.start();
     }
 
     if (startVerifyExistingBtn) {
-        startVerifyExistingBtn.addEventListener('click', async () => {
-            if (!activeStream) {
-                const ok = await startCamera(verifyExistingVideo);
-                if (!ok) return;
-            }
-            startVerifyExistingBtn.disabled = true;
-            pollingVerify = true;
-            verifyExistingLoop();
-        });
+        startVerifyExistingBtn.addEventListener('click', launchExistingVerifyChallenge);
     }
 
     if (startReEnrollModeBtn) {
@@ -232,7 +282,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
                 const data = await window.parseJsonResponse(res);
                 if (data.success) {
-                    showAlert('Enrolled eye template deleted. Reloading profile...', 'info');
+                    showAlert('Enrolled biometric template deleted. Reloading profile...', 'info');
                     setTimeout(() => window.location.reload(), 800);
                 } else {
                     showAlert(data.error || 'Could not delete template.');
@@ -243,72 +293,178 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    async function enrollLoop() {
-        if (!pollingEnroll || isFinalizing) return;
-        const frames = await captureBurst(enrollVideo, enrollCanvas, 3, 95);
-        if (!pollingEnroll || isFinalizing) return;
-        if (frames.length > 0) {
-            try {
-                const res = await fetch('/api/receiver/enroll/frame', {
-                    method: 'POST',
-                    headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
-                    body: JSON.stringify({ frames })
-                });
-                const data = await window.parseJsonResponse(res);
-                if (data.quality_error) {
-                    const msg = data.message || 'Low quality frame';
-                    enrollFeedback.textContent = lastCapturedCount >= cfg.targetFrames
-                        ? `${msg} (${lastCapturedCount}/${cfg.targetFrames} frames captured — hold steady in good lighting and blink naturally once to save.)`
-                        : msg;
-                    if (sharpnessBadge) {
-                        const blurry = msg.toLowerCase().includes('blur');
-                        sharpnessBadge.className = blurry ? 'badge badge-warning' : 'badge badge-success';
-                        sharpnessBadge.textContent = blurry ? 'Sharpness: Too Blurry' : 'Sharpness: OK';
-                    }
-                    if (lightingBadge) {
-                        const badLight = msg.toLowerCase().includes('dark') || msg.toLowerCase().includes('overexposed');
-                        lightingBadge.className = badLight ? 'badge badge-warning' : 'badge badge-success';
-                        lightingBadge.textContent = msg.toLowerCase().includes('dark') ? 'Lighting: Too Dark' : (msg.toLowerCase().includes('overexposed') ? 'Lighting: Glare' : 'Lighting: OK');
-                    }
-                } else if (data.success) {
-                    if (sharpnessBadge) {
-                        sharpnessBadge.className = 'badge badge-success';
-                        sharpnessBadge.textContent = 'Sharpness: Good';
-                    }
-                    if (lightingBadge) {
-                        lightingBadge.className = 'badge badge-success';
-                        lightingBadge.textContent = 'Lighting: Good';
-                    }
-                    updateProgress(data.captured, data.target);
-                    updateBlinkBadges(data.liveness_passed, data.liveness_prompt);
+    async function runGuidedEnrollmentLoop() {
+        const landmarker = await getClientFaceLandmarker();
+        const streamStart = performance.now();
+        let lastVideoTime = -1;
+        let poseIdx = 0;
+        let poseBatch = [];
+        let poseCapturedCount = 0;
+        const donePoses = new Set();
+        let lastCapTs = 0;
+        let lastServerState = { captured: 0, target: cfg.targetFrames, liveness_passed: false };
+        let blinkInFlight = [];
 
-                    if (data.captured >= data.target && !data.liveness_passed) {
-                        enrollFeedback.textContent = `${data.captured}/${data.target} frames captured — ${data.liveness_prompt || 'Blink naturally once to save your template!'}`;
-                    } else {
-                        enrollFeedback.textContent = data.message;
-                    }
+        async function uploadBatch(frames, poseKey) {
+            if (!frames.length) return null;
+            const res = await fetch('/api/receiver/enroll/frame', {
+                method: 'POST',
+                headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ frames, pose: poseKey, mirrored: false, guided: true })
+            });
+            return await window.parseJsonResponse(res);
+        }
 
-                    if (data.captured >= data.target && data.liveness_passed) {
-                        pollingEnroll = false;
-                        await finalizeEnrollment();
-                        return;
-                    }
-                } else {
-                    enrollFeedback.textContent = data.error || 'Frame rejected';
-                }
-            } catch (err) {
-                enrollFeedback.textContent = `Error: ${err.message}`;
+        const stepFrame = async () => {
+            if (!pollingEnroll || isFinalizing) return;
+            if (document.hidden) {
+                enrollFeedback.textContent = 'Tab hidden — enrollment paused. Return to this tab to continue.';
+                setTimeout(() => { if (pollingEnroll) enrollRafId = requestAnimationFrame(stepFrame); }, 250);
+                return;
             }
-        }
-        if (pollingEnroll && !isFinalizing) {
-            enrollTimer = setTimeout(enrollLoop, 30);
-        }
+
+            const now = performance.now();
+            if (now - streamStart < 1000) {
+                if (enrollGuideOverlay) enrollGuideOverlay.textContent = 'Warming up camera (auto-exposure)...';
+                enrollRafId = requestAnimationFrame(stepFrame);
+                return;
+            }
+
+            // Fallback path if client WASM unavailable
+            if (!landmarker) {
+                const cap = captureRawJpeg(enrollVideo, enrollCanvas, 480, 0.78);
+                if (cap && now - lastCapTs >= 250) {
+                    lastCapTs = now;
+                    try {
+                        const data = await uploadBatch([cap.dataUrl], GUIDED_POSES[Math.min(poseIdx, GUIDED_POSES.length - 1)].key);
+                        if (data && data.success) {
+                            lastServerState = data;
+                            updateProgress(data.captured, data.target);
+                            updateBlinkBadges(data.liveness_passed);
+                            if (data.captured >= data.target && data.liveness_passed) {
+                                pollingEnroll = false;
+                                await finalizeEnrollment();
+                                return;
+                            }
+                        } else if (data && data.quality_error) {
+                            enrollFeedback.textContent = data.message;
+                        }
+                    } catch (e) {
+                        enrollFeedback.textContent = e.message;
+                    }
+                }
+                enrollRafId = requestAnimationFrame(stepFrame);
+                return;
+            }
+
+            if (enrollVideo.readyState >= 2 && enrollVideo.currentTime !== lastVideoTime) {
+                lastVideoTime = enrollVideo.currentTime;
+                let res = null;
+                try { res = landmarker.detectForVideo(enrollVideo, now); } catch (_) { res = null; }
+
+                if (!res || !res.faceLandmarks || res.faceLandmarks.length === 0) {
+                    drawGuideOverlay(enrollOverlayCanvas, null, true, '#f59e0b');
+                    if (enrollGuideOverlay) enrollGuideOverlay.textContent = 'No face found — center face in the oval.';
+                    enrollRafId = requestAnimationFrame(stepFrame);
+                    return;
+                }
+
+                const m = analyzeLandmarks(
+                    res.faceLandmarks[0],
+                    res.faceBlendshapes && res.faceBlendshapes[0],
+                    enrollVideo.videoWidth || 640,
+                    enrollVideo.videoHeight || 480
+                );
+                const curPose = GUIDED_POSES[Math.min(poseIdx, GUIDED_POSES.length - 1)];
+                updatePosePills(curPose.key, donePoses);
+
+                const distHint = m.interocularRatio < 0.13 ? 'move_closer' : (m.interocularRatio > 0.44 ? 'move_farther' : 'ok');
+                const matchedPose = curPose.match(m);
+                drawGuideOverlay(enrollOverlayCanvas, m, true, matchedPose && distHint === 'ok' ? '#10b981' : '#38bdf8');
+
+                const needBlinkOnly = lastServerState.captured >= lastServerState.target && !lastServerState.liveness_passed;
+                if (enrollGuideOverlay) {
+                    enrollGuideOverlay.textContent = needBlinkOnly
+                        ? 'All poses captured! Blink naturally once to complete.'
+                        : curPose.label;
+                }
+
+                if (now - lastCapTs >= 130) {
+                    const cap = captureRawJpeg(enrollVideo, enrollCanvas, 480, 0.78);
+                    lastCapTs = now;
+                    if (cap) {
+                        updateQualityBadges(distHint, cap.brightness, true);
+                        if (cap.brightness < 30) {
+                            enrollFeedback.textContent = 'Too dark — add light facing your face.';
+                        } else if (cap.brightness > 230) {
+                            enrollFeedback.textContent = 'Overexposed — reduce bright glare behind you.';
+                        } else if (needBlinkOnly) {
+                            blinkInFlight.push(cap.dataUrl);
+                            if (blinkInFlight.length >= 4) {
+                                const batch = blinkInFlight.splice(0, 4);
+                                const data = await uploadBatch(batch, 'CLOSER');
+                                if (data && data.success) {
+                                    lastServerState = data;
+                                    updateProgress(data.captured, data.target);
+                                    updateBlinkBadges(data.liveness_passed);
+                                    if (data.captured >= data.target && data.liveness_passed) {
+                                        pollingEnroll = false;
+                                        await finalizeEnrollment();
+                                        return;
+                                    }
+                                } else if (data && data.quality_error) {
+                                    updateQualityBadges(distHint, cap.brightness, false, 'Hold Still');
+                                    enrollFeedback.textContent = data.message;
+                                }
+                            }
+                        } else if (distHint === 'ok' && (matchedPose || poseIdx >= GUIDED_POSES.length)) {
+                            poseBatch.push(cap.dataUrl);
+                            enrollFeedback.textContent = `Hold steady: ${curPose.label} (${poseCapturedCount + poseBatch.length}/${curPose.minFrames})`;
+                            if (poseBatch.length >= 2) {
+                                const toSend = poseBatch.splice(0, 2);
+                                const data = await uploadBatch(toSend, curPose.key);
+                                if (data && data.success) {
+                                    lastServerState = data;
+                                    poseCapturedCount += toSend.length;
+                                    updateProgress(data.captured, data.target);
+                                    updateBlinkBadges(data.liveness_passed);
+                                    if (poseCapturedCount >= curPose.minFrames) {
+                                        donePoses.add(curPose.key);
+                                        poseIdx++;
+                                        poseCapturedCount = 0;
+                                    }
+                                    if (data.captured >= data.target && data.liveness_passed) {
+                                        updatePosePills('', new Set(GUIDED_POSES.map(p => p.key)));
+                                        pollingEnroll = false;
+                                        await finalizeEnrollment();
+                                        return;
+                                    }
+                                } else if (data && data.quality_error) {
+                                    updateQualityBadges(distHint, cap.brightness, false, 'Too Blurry');
+                                    enrollFeedback.textContent = data.message;
+                                }
+                            }
+                        } else {
+                            enrollFeedback.textContent = distHint === 'move_closer'
+                                ? 'Move closer so your face fills the oval guide.'
+                                : (distHint === 'move_farther' ? 'Move back slightly from the camera.' : `Adjust angle: ${curPose.label}`);
+                        }
+                    }
+                }
+            }
+
+            if (pollingEnroll && !isFinalizing) {
+                enrollRafId = requestAnimationFrame(stepFrame);
+            }
+        };
+
+        enrollRafId = requestAnimationFrame(stepFrame);
     }
 
     async function finalizeEnrollment() {
         if (isFinalizing) return;
         isFinalizing = true;
-        enrollFeedback.textContent = 'Encrypting centroid biometric template with AES-256-GCM...';
+        enrollFeedback.textContent = 'Checking 1:N uniqueness & encrypting prototypes with AES-256-GCM...';
         try {
             const res = await fetch('/api/receiver/enroll/complete', {
                 method: 'POST',
@@ -340,7 +496,7 @@ document.addEventListener('DOMContentLoaded', () => {
             isFinalizing = false;
             startEnrollCaptureBtn.disabled = true;
             pollingEnroll = true;
-            enrollLoop();
+            runGuidedEnrollmentLoop();
         });
     }
 
@@ -348,16 +504,17 @@ document.addEventListener('DOMContentLoaded', () => {
         resetEnrollBufferBtn.addEventListener('click', async () => {
             pollingEnroll = false;
             isFinalizing = false;
-            if (enrollTimer) {
-                clearTimeout(enrollTimer);
-                enrollTimer = null;
+            if (enrollRafId) {
+                cancelAnimationFrame(enrollRafId);
+                enrollRafId = null;
             }
             await fetch('/api/receiver/enroll/reset-buffer', {
                 method: 'POST',
                 headers: window.csrfHeaders()
             });
             updateProgress(0, cfg.targetFrames);
-            updateBlinkBadges(false, null);
+            updatePosePills('STRAIGHT', new Set());
+            updateBlinkBadges(false);
             if (livenessEnrollBadge) {
                 livenessEnrollBadge.className = 'badge badge-primary';
                 livenessEnrollBadge.textContent = 'Blink Check: Pending';
@@ -367,7 +524,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 enrollLivenessInline.textContent = 'Blink Check: Pending';
             }
             startEnrollCaptureBtn.disabled = false;
-            enrollFeedback.textContent = 'Capture buffer reset. Ready to capture again.';
+            enrollFeedback.textContent = 'Capture buffer reset. Click Start Guided Enrollment.';
         });
     }
-});
+
+    window.addEventListener('beforeunload', () => { stopCamera(); });
+}
+
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initEnrollPage);
+} else {
+    initEnrollPage();
+}

@@ -195,44 +195,53 @@
         </div>
     </section>
 
-    <!-- STEP 4: Eye Verification Only -->
+    <!-- STEP 4: Live Biometric Verification Only -->
     <section class="card step-panel" id="panelStep4" style="display: none;" aria-labelledby="step4Heading">
         <div class="card-header">
-            <h2 id="step4Heading"><span>Step 4: Biometric Eye Verification</span></h2>
+            <h2 id="step4Heading"><span>Step 4: Biometric Verification (1:1)</span></h2>
             <span class="badge badge-warning">State: KEY_SHOWN</span>
         </div>
         <div class="panel-body">
-            <p class="text-muted">Look at your webcam and complete a natural <strong>blink</strong>. Your live eye scan is compared (&ge; 90.0% similarity) against your enrolled eye template. Three failures lock this transfer for 15 minutes.</p>
+            <p class="text-muted">Look at your webcam and complete the server-assigned liveness prompt (natural blink or slight head turn). Your identity is verified strictly 1:1 against your logged-in account's encrypted prototypes. Three failed attempts lock this transfer for 15 minutes.</p>
 
             <div class="biometric-viewport-container">
                 <div class="camera-card">
                     <video id="verifyVideo" playsinline autoplay muted class="camera-stream"></video>
+                    <canvas id="verifyOverlayCanvas" class="biometric-overlay-canvas" aria-hidden="true"></canvas>
                     <canvas id="verifyCanvas" style="display: none;"></canvas>
                     <div class="liveness-indicator" id="livenessPrompt" aria-live="polite">
-                        <strong>Blink Now:</strong> Please blink naturally to confirm liveness...
+                        <strong>Ready:</strong> Click Start Live Verification to begin...
                     </div>
                 </div>
 
                 <div class="verification-stats-card">
-                    <h3>Live Match Verification</h3>
+                    <h3>Live 1:1 Identity Verification</h3>
+                    {% if biometric_debug %}
                     <div class="match-meter-box">
                         <div class="meter-label">
-                            <span>Cosine Similarity:</span>
+                            <span>Debug Similarity Score:</span>
                             <strong id="simScoreLabel" class="mono">0.00%</strong>
                         </div>
                         <div class="meter-bar-container">
                             <div class="meter-bar" id="simMeterBar" style="width: 0%;"></div>
                         </div>
-                        <small class="text-muted">Threshold: &ge; 90.0% match against your enrolled template</small>
+                        <small class="text-muted">Shown only because BIOMETRIC_DEBUG=1</small>
+                    </div>
+                    {% endif %}
+
+                    <div class="quality-badges" aria-live="polite">
+                        <span class="badge badge-outline" id="verifyDistanceBadge">Distance: Ready</span>
+                        <span class="badge badge-outline" id="verifyLightingBadge">Lighting: Ready</span>
+                        <span class="badge badge-info" id="verifyCountdownBadge" style="display: none;">6s</span>
                     </div>
 
                     <div class="attempts-indicator" id="eyeAttemptsLabel" aria-live="polite">Verification Attempts Left: 3</div>
 
                     <div class="feedback-card" id="verifyFeedback" aria-live="polite">
-                        <span>Click Start Live Eye Verification and blink naturally when prompted.</span>
+                        <span>Click Start Live Verification and follow the live prompt.</span>
                     </div>
 
-                    <button type="button" class="btn btn-success btn-block btn-large" id="startVerifyBtn">Start Live Eye Verification</button>
+                    <button type="button" class="btn btn-success btn-block btn-large" id="startVerifyBtn">Start Live Verification</button>
                 </div>
             </div>
         </div>
@@ -269,8 +278,9 @@
 {% block scripts %}
 <script>
     window.RECEIVER_INIT = {
-        selectedTransferId: {{ (selected_transfer.id if selected_transfer else '')|tojson }}
+        selectedTransferId: {{ (selected_transfer.id if selected_transfer else '')|tojson }},
+        biometricDebug: {{ 'true' if biometric_debug else 'false' }}
     };
 </script>
-<script src="{{ url_for('static', filename='js/receiver.js') }}"></script>
+<script type="module" src="{{ url_for('static', filename='js/receiver.js') }}"></script>
 {% endblock %}
