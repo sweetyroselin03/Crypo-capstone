@@ -1,0 +1,15 @@
+name: Render Free-Tier Keep-Alive (Optional)
+
+on:
+  schedule:
+    # Pings /healthz every 10 minutes to reduce free-tier cold starts.
+    # Disable this workflow in GitHub Actions if not needed.
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping-healthz:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake Render health endpoint
+        run: curl -fsS --max-time 30 https://crypo-capstone.onrender.com/healthz

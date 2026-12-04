@@ -111,18 +111,27 @@ python run_all_tests.py
 
 ---
 
-## 6. Deploy on Render
+## 6. Deploy (Render Backend + Vercel Front-Door Proxy)
 
-The repository includes `.python-version` (`3.11.9`), `Procfile`, `render.yaml`, and a lightweight `/healthz` endpoint preconfigured for Render's Free Web Service tier (512 MB RAM).
+Because this full-stack Python Flask application bundles MediaPipe + OpenCV (>250 MB serverless bundle limit) and relies on stateful biometric buffers + SQLite storage, **Render** hosts the real Flask/Gunicorn backend (`https://crypo-capstone.onrender.com`) while **Vercel** (`frontend/vercel.json`) acts as a clean zero-build single-origin HTTPS reverse proxy.
 
-### Service Settings (Render Dashboard -> Settings)
+### A. Render Dashboard Settings (Backend)
 - **Root Directory:** *(leave blank — repo root contains `app.py` and `requirements.txt`)*
-- **Runtime / Environment:** `Python 3` (`.python-version` pins `3.11.9`)
+- **Runtime / Python Version:** `Python 3` (`.python-version` pins `3.11.9`)
 - **Build Command:** `pip install -r requirements.txt`
 - **Start Command:** `gunicorn app:app --workers 1 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT`
 - **Health Check Path:** `/healthz`
 
 > **Important if upgrading an older Render service:** Clear any stale **Root Directory** (such as `backend`) and verify **Start Command** points to `app:app` rather than `wsgi:app`.
+
+### B. Vercel Dashboard Settings (Front-Door Proxy: `secure-key-xchange`)
+- **Root Directory:** `frontend`
+- **Framework Preset:** `Other`
+- **Build Command:** *(empty, Override OFF — clear any old `vite build` command)*
+- **Output Directory:** `public` (or leave default from `frontend/vercel.json`, which points to empty `frontend/public/` with no `index.html`)
+- **Install Command:** *(empty, Override OFF — no `npm install` needed)*
+
+`frontend/vercel.json` rewrites `/` and `/(.*)` directly to `https://crypo-capstone.onrender.com/$1`, giving browsers a single HTTPS origin (required for webcam `getUserMedia` and session cookies without CORS). The Flask app wraps `ProxyFix` so `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` propagate client IPs accurately into `AuditLog`.
 
 ### Environment Variables (Render Dashboard -> Environment)
 | Variable | Required | Value / Notes |
@@ -131,19 +140,21 @@ The repository includes `.python-version` (`3.11.9`), `Procfile`, `render.yaml`,
 | `BIOMETRIC_SECRET_KEY` | Yes | Random 32+ char hex secret (AES-256-GCM biometric template key derivation). App refuses to boot in production without it. |
 | `FLASK_ENV` | Recommended | `production` |
 | `FLASK_DEBUG` | Recommended | `0` |
-| `SESSION_COOKIE_SECURE` | Recommended | `1` (Render serves HTTPS automatically) |
+| `SESSION_COOKIE_SECURE` | Recommended | `1` (defaults to `1` in production; both Vercel and Render serve HTTPS) |
 | `DATA_DIR` | Optional (Persistence) | Path to mounted Render Persistent Disk (e.g., `/var/data`) for `crypto_cp.db`, `encrypted/`, and `qrcodes/` (defaults to `./data`). |
 | `DATABASE_URL` | Optional | SQLAlchemy connection string (defaults to `sqlite:///<DATA_DIR>/crypto_cp.db`). |
 
-### Reading Logs & Troubleshooting
-- **Build Logs:** Open Render Dashboard -> service -> **Logs** (or the failed **Events** deploy entry) -> filter **Build**. If `mediapipe` pulls non-headless `opencv-contrib-python` and triggers `ImportError: libGL.so.1` at runtime on a minimal Linux image, set **Build Command** to:
+### Reading Logs & Optional Keep-Alive
+- **Render Build Logs:** Open Render Dashboard -> service -> **Logs** -> filter **Build**. If `mediapipe` pulls non-headless `opencv-contrib-python` and triggers `ImportError: libGL.so.1` on minimal Linux, set **Build Command** to:
   `pip install -r requirements.txt && pip uninstall -y opencv-contrib-python opencv-python && pip install --no-cache-dir opencv-python-headless==4.11.0.86`
-- **Runtime Logs:** Filter **Runtime** in Render Logs to confirm `[Boot]` startup and `GET /healthz 200` without `Worker (pid:...) was sent SIGKILL` (out-of-memory). Always keep `--workers 1 --threads 4` on the 512 MB free plan so MediaPipe does not duplicate across worker processes.
+- **Render Runtime Logs:** Filter **Runtime** in Render Logs to confirm `GET /healthz 200` and ensure no OOM `SIGKILL` (keep `--workers 1 --threads 4`).
+- **Vercel Logs:** Open Vercel Dashboard -> `secure-key-xchange` -> **Deployments** -> **Build Logs** (confirm no `npm install` or `vite build` runs).
+- **Optional Keep-Alive Cron:** `.github/workflows/keepalive.yml` pings `/healthz` every 10 minutes via GitHub Actions (`workflow_dispatch` or scheduled cron) to reduce free-tier cold starts. Disable it under GitHub **Actions** if not needed.
 
-### Persistent Storage vs. Render Free Tier
-- **HTTPS Ready:** Render provides TLS/HTTPS out of the box, enabling browser `getUserMedia` webcam eye-scanning without localhost exceptions.
-- **15-Minute Spin-Down (Free Tier):** Free web services sleep after 15 minutes of inactivity; the first request after sleep takes ~30–50s to cold-start.
-- **Persistence Across Redeploys:** Render's Free tier uses an ephemeral disk, so `crypto_cp.db`, `.enc` files, and QR PNGs reset on redeploy unless you attach a **Render Persistent Disk** (requires a paid `starter` instance, mounted at `/var/data` with `DATA_DIR=/var/data` in `render.yaml`) or point `DATABASE_URL` at managed PostgreSQL.
+### Render Free Tier Limits
+- **HTTPS Ready:** Both Vercel and Render provide TLS/HTTPS automatically for webcam `getUserMedia` access.
+- **15-Minute Spin-Down & Slow First Request:** Free web services sleep after 15 minutes of inactivity; the first request after sleep can take ~50s (and may briefly trigger a retryable `504` wake-up prompt on the Vercel proxy).
+- **Ephemeral Filesystem on Free Plan:** Render's Free tier wipes its disk on restart/redeploy, erasing transfers, encrypted `.enc`/QR files, enrolled biometric templates, and audit logs unless you attach a **Render Persistent Disk** (paid `starter` plan, mounted at `/var/data` with `DATA_DIR=/var/data`) or managed PostgreSQL (`DATABASE_URL`).
 
 ---
 

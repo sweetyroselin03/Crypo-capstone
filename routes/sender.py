@@ -5,7 +5,7 @@ import pandas as pd
 import qrcode
 from flask import Blueprint, request, render_template, jsonify, send_file, current_app
 from werkzeug.utils import secure_filename
-from database import SessionLocal, Transfer, log_audit, get_encrypted_dir, get_qrcodes_dir
+from database import SessionLocal, Transfer, log_audit, get_encrypted_dir, get_qrcodes_dir, get_client_ip
 from crypto.aes import AESCipher
 from crypto.blowfish import BlowfishCipher
 from crypto.keywrap import KeyWrapper
@@ -144,7 +144,7 @@ def upload_and_encrypt():
                 status="SUCCESS",
                 details=f"File {safe_name} encrypted using {cipher_type} (Size: {size_kb:.2f} KB, Time: {enc_time_ms:.2f} ms)",
                 transfer_id=transfer_id,
-                ip_address=request.remote_addr or "127.0.0.1"
+                ip_address=get_client_ip()
             )
         finally:
             db.close()
@@ -162,8 +162,9 @@ def upload_and_encrypt():
             "qr_payload": qr_payload
         })
 
-    except Exception as e:
-        return jsonify({"success": False, "error": f"Encryption failed: {str(e)}"}), 500
+    except Exception:
+        current_app.logger.exception("File upload/encryption failed")
+        return jsonify({"success": False, "error": "Encryption failed. Please verify your .xlsx file and try again."}), 500
 
 
 @sender_bp.route('/download/encrypted/<transfer_id>', methods=['GET'])

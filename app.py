@@ -2,6 +2,7 @@ import os
 import secrets
 import warnings
 from flask import Flask, render_template, jsonify, request
+from werkzeug.middleware.proxy_fix import ProxyFix
 from database import init_db, get_encrypted_dir, get_qrcodes_dir
 from routes.sender import sender_bp
 from routes.receiver import receiver_bp
@@ -49,13 +50,17 @@ def _ensure_runtime_dirs(base_dir: str) -> None:
 
 
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
 # Security configuration
 app.config['SECRET_KEY'] = _resolve_secret_key()
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16 MB max upload
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-app.config['SESSION_COOKIE_SECURE'] = os.getenv('SESSION_COOKIE_SECURE', '0') == '1'
+app.config['SESSION_COOKIE_SECURE'] = os.getenv(
+    'SESSION_COOKIE_SECURE',
+    '1' if _is_production() else '0',
+) == '1'
 
 # Initialize storage directories and Database
 _ensure_runtime_dirs(app.root_path)
@@ -110,6 +115,14 @@ def server_error(e):
     if _wants_json_response():
         return jsonify({"error": "Internal server error."}), 500
     return render_template('500.html'), 500
+
+
+@app.errorhandler(504)
+def gateway_timeout(e):
+    msg = "Backend server is waking up from idle sleep. Please retry in a few seconds."
+    if _wants_json_response():
+        return jsonify({"success": False, "error": msg, "waking_up": True}), 504
+    return render_template('504.html', error_message=msg), 504
 
 
 if __name__ == '__main__':

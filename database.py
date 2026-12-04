@@ -1,7 +1,11 @@
 import os
+import logging
 from datetime import datetime, timezone
+from flask import has_request_context, request
 from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Text, LargeBinary
 from sqlalchemy.orm import declarative_base, sessionmaker
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), 'data'))
 
@@ -98,10 +102,25 @@ def init_db():
     Base.metadata.create_all(bind=engine)
 
 
-def log_audit(step: str, status: str, details: str, transfer_id: str = None, ip_address: str = "127.0.0.1"):
+def get_client_ip() -> str:
+    """
+    Returns the originating client IP address safely behind reverse proxies
+    (Vercel -> Render), preferring the leftmost entry in request.access_route.
+    """
+    if not has_request_context():
+        return "127.0.0.1"
+    if request.access_route:
+        first_ip = (request.access_route[0] or "").strip()
+        if first_ip:
+            return first_ip[:64]
+    return (request.remote_addr or "127.0.0.1")[:64]
+
+
+def log_audit(step: str, status: str, details: str, transfer_id: str = None, ip_address: str = None):
     """
     Appends an audit log record. Ensures secrets are never logged.
     """
+    resolved_ip = ip_address if ip_address is not None else get_client_ip()
     db = SessionLocal()
     try:
         entry = AuditLog(
@@ -109,13 +128,13 @@ def log_audit(step: str, status: str, details: str, transfer_id: str = None, ip_
             step=step,
             status=status,
             details=details,
-            ip_address=ip_address
+            ip_address=resolved_ip
         )
         db.add(entry)
         db.commit()
-    except Exception as e:
+    except Exception:
         db.rollback()
-        print(f"Error logging audit: {e}")
+        logger.exception("Error logging audit record")
     finally:
         db.close()
 

@@ -1,9 +1,12 @@
 import os
+import logging
 import cv2
 import numpy as np
 
 # Suppress TensorFlow logging warnings
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
+
+logger = logging.getLogger(__name__)
 
 class QualityError(Exception):
     pass
@@ -43,7 +46,7 @@ class EyeDetector:
                 )
                 self._mediapipe_detector = vision.FaceLandmarker.create_from_options(options)
             except Exception as e:
-                print(f"[EyeDetector] MediaPipe tasks initialization note: {e}. Falling back to OpenCV detector.")
+                logger.info("MediaPipe tasks initialization note: %s. Falling back to OpenCV detector.", e)
                 self._mediapipe_detector = None
 
     @staticmethod

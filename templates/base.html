@@ -123,6 +123,16 @@
                 if (item.parentNode) item.parentNode.removeChild(item);
             }, 3500);
         };
+        window.parseJsonResponse = async function (res) {
+            if (res.status === 502 || res.status === 503 || res.status === 504) {
+                throw new Error('Backend server is waking up from idle sleep (can take ~50s on free tier). Please wait and retry.');
+            }
+            var ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (!ct.includes('application/json')) {
+                throw new Error('Unexpected response (HTTP ' + res.status + '). If the server is waking up, please retry in a few seconds.');
+            }
+            return await res.json();
+        };
     </script>
     {% block scripts %}{% endblock %}
 </body>

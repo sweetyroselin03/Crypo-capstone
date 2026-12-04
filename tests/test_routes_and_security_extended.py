@@ -384,6 +384,60 @@ class TestRoutesAndSecurityExtended(unittest.TestCase):
         finally:
             shutil.rmtree(tmp_data, ignore_errors=True)
 
+    def test_proxy_headers_client_ip_and_504_and_session_isolation(self):
+        from werkzeug.exceptions import GatewayTimeout
+        from app import gateway_timeout
+
+        # 1. ProxyFix + get_client_ip records real client IP in AuditLog behind Vercel -> Render proxies
+        sample_res = self.client.get('/data/sample_contract.xlsx')
+        proxy_headers = {
+            'X-Forwarded-For': '203.0.113.42, 76.76.21.1',
+            'X-Forwarded-Proto': 'https',
+            'X-Forwarded-Host': 'secure-key-xchange.vercel.app',
+        }
+        up = self.client.post(
+            '/sender/upload',
+            data={
+                'file': (io.BytesIO(sample_res.data), 'sample_contract.xlsx'),
+                'cipher_type': 'AES',
+                'password': 'ProxyTestPassword#1'
+            },
+            content_type='multipart/form-data',
+            headers=proxy_headers,
+        ).get_json()
+        tid = up['transfer_id']
+
+        db = SessionLocal()
+        try:
+            row = db.query(AuditLog).filter(AuditLog.transfer_id == tid, AuditLog.step == 'FILE_ENCRYPT').first()
+            self.assertIsNotNone(row)
+            self.assertEqual(row.ip_address, '203.0.113.42')
+        finally:
+            db.close()
+
+        # 2. GatewayTimeout (504) handler renders waking-up HTML for pages and JSON for /api/*
+        with app.test_request_context('/sender', headers={'Accept': 'text/html'}):
+            html_resp, html_code = gateway_timeout(GatewayTimeout())
+            self.assertEqual(html_code, 504)
+            self.assertIn('Server Is Waking Up', html_resp)
+
+        with app.test_request_context('/api/receiver/qr-scan', headers={'Accept': 'application/json'}):
+            json_resp, json_code = gateway_timeout(GatewayTimeout())
+            self.assertEqual(json_code, 504)
+            self.assertTrue(json_resp.get_json()['waking_up'])
+
+        # 3. Separate browser sessions maintain independent biometric session IDs
+        c1 = app.test_client()
+        c2 = app.test_client()
+        c1.get('/receiver')
+        c2.get('/receiver')
+        r_c1 = c1.post('/api/receiver/qr-scan', json={'qr_payload': up['qr_payload']})
+        r_c2 = c2.post('/api/receiver/qr-scan', json={'qr_payload': up['qr_payload']})
+        self.assertEqual(r_c1.status_code, 200)
+        self.assertEqual(r_c2.status_code, 200)
+        with c1.session_transaction() as s1, c2.session_transaction() as s2:
+            self.assertNotEqual(s1.get('bio_session_id'), s2.get('bio_session_id'))
+
 
 if __name__ == '__main__':
     unittest.main()

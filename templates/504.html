@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+
+{% block title %}504 Server Waking Up | Crypto-CP{% endblock %}
+
+{% block content %}
+<section class="card error-card" aria-labelledby="err504Title">
+    <div class="error-code">504</div>
+    <h1 id="err504Title">Server Is Waking Up</h1>
+    <p class="text-muted" style="margin: 1rem 0 1.5rem;">
+        {{ error_message or "The backend web service on Render is waking up from free-tier sleep (this can take up to 50 seconds). Please retry your request shortly." }}
+    </p>
+    <div class="cta-actions">
+        <button type="button" class="btn btn-primary" onclick="window.location.reload()">Retry Request</button>
+        <a href="/" class="btn btn-secondary">Return Home</a>
+    </div>
+</section>
+{% endblock %}

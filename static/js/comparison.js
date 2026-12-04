@@ -156,7 +156,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         try {
             const res = await fetch('/api/benchmark/run');
-            const data = await res.json();
+            const data = await window.parseJsonResponse(res);
 
             if (!data.success) {
                 showBenchmarkAlert('Benchmark failed: ' + (data.error || 'Unknown error'), 'danger');

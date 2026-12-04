@@ -199,7 +199,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ qr_image_b64: frameB64 })
             })
-            .then(res => res.json().then(data => ({ status: res.status, data })))
+            .then(res => window.parseJsonResponse(res).then(data => ({ status: res.status, data })))
             .then(({ status, data }) => {
                 if (data.success) {
                     stopCamera();
@@ -229,7 +229,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 method: 'POST',
                 body: formData
             })
-            .then(res => res.json().then(data => ({ status: res.status, data })))
+            .then(res => window.parseJsonResponse(res).then(data => ({ status: res.status, data })))
             .then(({ status, data }) => {
                 if (data.success) {
                     handleQrSuccess(data);
@@ -259,7 +259,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ qr_payload: token })
             });
-            const data = await res.json();
+            const data = await window.parseJsonResponse(res);
             if (data.success) {
                 handleQrSuccess(data);
             } else if (res.status === 423) {
@@ -313,7 +313,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify({ password: pwd })
             });
 
-            const data = await response.json();
+            const data = await window.parseJsonResponse(response);
 
             if (data.success) {
                 showAlert('Password verified. Proceeding to secret key reveal.', 'success');
@@ -352,7 +352,7 @@ document.addEventListener('DOMContentLoaded', () => {
     async function loadSecretKey() {
         try {
             const res = await fetch('/api/receiver/secret-key');
-            const data = await res.json();
+            const data = await window.parseJsonResponse(res);
             if (!data.success) {
                 showAlert(`Failed to retrieve secret key: ${data.error}`);
                 return;
@@ -392,14 +392,21 @@ document.addEventListener('DOMContentLoaded', () => {
         updateKeyDisplay();
     });
 
-    copyKeyBtn.addEventListener('click', () => {
-        if (secretKeyData) {
-            navigator.clipboard.writeText(secretKeyData.key_hex);
+    copyKeyBtn.addEventListener('click', async () => {
+        if (!secretKeyData) return;
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(secretKeyData.key_hex);
+            } else {
+                throw new Error('Clipboard API unavailable');
+            }
             copyKeyBtn.innerHTML = ICONS.check + '<span>Copied</span>';
             if (window.showToast) window.showToast('Key hex copied to clipboard.', 'info');
             setTimeout(() => {
                 copyKeyBtn.innerHTML = ICONS.copy + '<span>Copy Key Hex</span>';
             }, 2000);
+        } catch (err) {
+            showAlert('Could not copy automatically. Reveal and copy the key manually.', 'info');
         }
     });
 
@@ -489,7 +496,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify({ frame: frameB64 })
             });
 
-            const data = await res.json();
+            const data = await window.parseJsonResponse(res);
 
             if (data.quality_error) {
                 const msg = data.message || 'Low quality frame';
@@ -534,7 +541,7 @@ document.addEventListener('DOMContentLoaded', () => {
         enrollFeedback.innerHTML = `${ICONS.spinner}<span>Encrypting Biometric Template...</span>`;
         try {
             const res = await fetch('/api/receiver/eye-enroll-complete', { method: 'POST' });
-            const data = await res.json();
+            const data = await window.parseJsonResponse(res);
             if (data.success) {
                 showAlert('Biometric eye template enrolled and encrypted at rest.', 'success');
                 stopCamera();
@@ -599,7 +606,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify({ frame: frameB64 })
             });
 
-            const data = await res.json();
+            const data = await window.parseJsonResponse(res);
 
             if (data.liveness_pending) {
                 livenessPrompt.innerHTML = `<strong>Blink Now:</strong> ${escapeHtml(data.prompt)}`;
@@ -661,7 +668,7 @@ document.addEventListener('DOMContentLoaded', () => {
     async function loadDecryptedData() {
         try {
             const res = await fetch('/api/receiver/view-data');
-            const data = await res.json();
+            const data = await window.parseJsonResponse(res);
 
             if (!data.success) {
                 showAlert(`Decryption error: ${data.error}`);

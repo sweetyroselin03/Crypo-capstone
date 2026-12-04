@@ -1,12 +1,13 @@
 import os
 import io
 import time
+import uuid
 import base64
 import cv2
 import numpy as np
 import pandas as pd
 from flask import Blueprint, request, render_template, jsonify, session, send_file, current_app
-from database import SessionLocal, Transfer, BiometricTemplate, log_audit
+from database import SessionLocal, Transfer, BiometricTemplate, log_audit, get_client_ip
 from state_machine import ReceiverStateMachine, ReceiverState, StateMachineError
 from crypto.aes import AESCipher
 from crypto.blowfish import BlowfishCipher
@@ -21,6 +22,19 @@ receiver_bp = Blueprint('receiver', __name__)
 eye_detector = EyeDetector()
 liveness_trackers: dict[str, LivenessTracker] = {}
 enrollment_buffers: dict[str, list[np.ndarray]] = {}
+MAX_QR_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _get_bio_session_id() -> str:
+    bio_sid = session.get('bio_session_id')
+    if not bio_sid:
+        bio_sid = uuid.uuid4().hex
+        session['bio_session_id'] = bio_sid
+    return bio_sid
+
+
+def _get_tracker_key(transfer_id: str) -> str:
+    return f"{_get_bio_session_id()}:{transfer_id}"
 
 
 def get_liveness_tracker(session_id: str) -> LivenessTracker:
@@ -40,7 +54,14 @@ def decode_base64_image(b64_string: str) -> np.ndarray:
 
 @receiver_bp.route('/receiver', methods=['GET'])
 def receiver_page():
+    old_tid = ReceiverStateMachine.get_current_transfer_id()
+    old_sid = session.get('bio_session_id')
+    if old_tid and old_sid:
+        key = f"{old_sid}:{old_tid}"
+        enrollment_buffers.pop(key, None)
+        liveness_trackers.pop(key, None)
     ReceiverStateMachine.reset()
+    session.pop('bio_session_id', None)
     return render_template('receiver.html')
 
 
@@ -68,6 +89,8 @@ def qr_scan():
     if not qr_payload_text and 'qr_image' in request.files:
         file = request.files['qr_image']
         img_bytes = file.read()
+        if len(img_bytes) > MAX_QR_IMAGE_BYTES:
+            return jsonify({"success": False, "error": "QR image exceeds 10 MB size limit."}), 400
         nparr = np.frombuffer(img_bytes, np.uint8)
         img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
         if img is not None:
@@ -95,8 +118,8 @@ def qr_scan():
         import json
         envelope = json.loads(raw_json)
         transfer_id = envelope.get("tid")
-    except Exception as e:
-        return jsonify({"success": False, "error": f"Invalid QR code envelope format: {str(e)}"}), 400
+    except Exception:
+        return jsonify({"success": False, "error": "Invalid QR code envelope format."}), 400
 
     db = SessionLocal()
     try:
@@ -110,7 +133,7 @@ def qr_scan():
                 status="FAILURE",
                 details=f"Rejected tampered or mismatched QR token for transfer {transfer_id}",
                 transfer_id=transfer_id,
-                ip_address=request.remote_addr or "127.0.0.1"
+                ip_address=get_client_ip()
             )
             return jsonify({"success": False, "error": "Tampered or invalid QR payload for this transfer."}), 400
 
@@ -124,9 +147,12 @@ def qr_scan():
             mins = int((transfer.eye_locked_until - now) / 60) + 1
             return jsonify({"success": False, "error": f"Biometric verification locked. Try again in {mins} minutes."}), 423
 
-        # Transition state
+        # Transition state & initialize per-session biometric buffers
         session['qr_payload'] = qr_payload_text
-        enrollment_buffers[transfer_id] = []
+        session['bio_session_id'] = uuid.uuid4().hex
+        tracker_key = _get_tracker_key(transfer_id)
+        enrollment_buffers[tracker_key] = []
+        liveness_trackers.pop(tracker_key, None)
         ReceiverStateMachine.transition_to(ReceiverState.QR_OK, transfer_id)
 
         log_audit(
@@ -134,7 +160,7 @@ def qr_scan():
             status="SUCCESS",
             details=f"QR code scanned successfully for transfer {transfer_id}",
             transfer_id=transfer_id,
-            ip_address=request.remote_addr or "127.0.0.1"
+            ip_address=get_client_ip()
         )
 
         return jsonify({
@@ -163,7 +189,7 @@ def verify_password():
         return jsonify({"success": False, "error": sme.message}), sme.status_code
 
     transfer_id = ReceiverStateMachine.get_current_transfer_id()
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     password = data.get('password', '').strip()
 
     if not password:
@@ -195,7 +221,7 @@ def verify_password():
                     status="LOCKED",
                     details=f"Transfer {transfer_id} locked after 5 failed password attempts",
                     transfer_id=transfer_id,
-                    ip_address=request.remote_addr or "127.0.0.1"
+                    ip_address=get_client_ip()
                 )
                 return jsonify({"success": False, "error": "5 failed attempts. Transfer locked for 15 minutes."}), 423
 
@@ -205,7 +231,7 @@ def verify_password():
                 status="FAILURE",
                 details=f"Incorrect password attempt for {transfer_id} ({remaining} remaining)",
                 transfer_id=transfer_id,
-                ip_address=request.remote_addr or "127.0.0.1"
+                ip_address=get_client_ip()
             )
             return jsonify({"success": False, "error": f"Incorrect password. {remaining} attempt(s) remaining."}), 401
 
@@ -225,7 +251,7 @@ def verify_password():
             status="SUCCESS",
             details=f"Password verified and keys unwrapped for {transfer_id}",
             transfer_id=transfer_id,
-            ip_address=request.remote_addr or "127.0.0.1"
+            ip_address=get_client_ip()
         )
 
         return jsonify({
@@ -271,7 +297,7 @@ def get_secret_key():
         status="SUCCESS",
         details="Secret key revealed on screen (auto-masked, 30s timer)",
         transfer_id=transfer_id,
-        ip_address=request.remote_addr or "127.0.0.1"
+        ip_address=get_client_ip()
     )
 
     return jsonify({
@@ -300,7 +326,7 @@ def eye_train_frame():
     except StateMachineError as sme:
         return jsonify({"success": False, "error": sme.message}), sme.status_code
 
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     frame_b64 = data.get('frame')
     if not frame_b64:
         return jsonify({"success": False, "error": "No camera frame provided"}), 400
@@ -320,21 +346,23 @@ def eye_train_frame():
             "quality_error": True,
             "message": str(qe)
         }), 422
-    except Exception as e:
-        return jsonify({"success": False, "error": f"Detection error: {str(e)}"}), 500
+    except Exception:
+        current_app.logger.exception("Biometric enrollment frame detection error")
+        return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
     finally:
         img_bgr = None
         del img_bgr
 
     embedding = BiometricFeatureExtractor.extract_embedding(detection["left_eye"], detection["right_eye"])
 
-    # Store frame embedding in server-side memory buffer (never in client cookie)
+    # Store frame embedding in session-scoped server buffer (never in client cookie)
     transfer_id = ReceiverStateMachine.get_current_transfer_id()
-    if transfer_id not in enrollment_buffers:
-        enrollment_buffers[transfer_id] = []
-    enrollment_buffers[transfer_id].append(embedding)
+    buf_key = _get_tracker_key(transfer_id)
+    if buf_key not in enrollment_buffers:
+        enrollment_buffers[buf_key] = []
+    enrollment_buffers[buf_key].append(embedding)
 
-    count = len(enrollment_buffers[transfer_id])
+    count = len(enrollment_buffers[buf_key])
     target = 20
 
     return jsonify({
@@ -358,7 +386,8 @@ def eye_enroll_complete():
         return jsonify({"success": False, "error": sme.message}), sme.status_code
 
     transfer_id = ReceiverStateMachine.get_current_transfer_id()
-    embeddings = enrollment_buffers.get(transfer_id, [])
+    buf_key = _get_tracker_key(transfer_id)
+    embeddings = enrollment_buffers.get(buf_key) or enrollment_buffers.get(transfer_id, [])
 
     if len(embeddings) < 15:
         return jsonify({
@@ -370,12 +399,13 @@ def eye_enroll_complete():
     BiometricMatcher.save_enrolled_template(transfer_id, final_centroid, sample_count=len(embeddings))
 
     # Clear memory buffer after successful template enrollment
+    enrollment_buffers.pop(buf_key, None)
     enrollment_buffers.pop(transfer_id, None)
 
     ReceiverStateMachine.transition_to(ReceiverState.EYE_ENROLLED, transfer_id)
 
-    # Initialize liveness tracker for Step 5
-    tracker = get_liveness_tracker(session.sid if hasattr(session, 'sid') else transfer_id)
+    # Initialize session-isolated liveness tracker for Step 5
+    tracker = get_liveness_tracker(buf_key)
     tracker.reset(challenge_type="BLINK")
 
     return jsonify({
@@ -391,9 +421,17 @@ def eye_re_enroll():
     """
     Allows user to re-enroll eye biometric template if desired.
     """
+    try:
+        ReceiverStateMachine.require_step(ReceiverState.EYE_ENROLLED)
+    except StateMachineError as sme:
+        return jsonify({"success": False, "error": sme.message}), sme.status_code
+
     transfer_id = ReceiverStateMachine.get_current_transfer_id()
     if transfer_id:
-        enrollment_buffers[transfer_id] = []
+        buf_key = _get_tracker_key(transfer_id)
+        enrollment_buffers[buf_key] = []
+        enrollment_buffers.pop(transfer_id, None)
+        liveness_trackers.pop(buf_key, None)
     return jsonify({"success": True, "message": "Biometric buffer cleared. Ready for re-enrollment."})
 
 
@@ -413,7 +451,7 @@ def eye_verify_frame():
         return jsonify({"success": False, "error": sme.message}), sme.status_code
 
     transfer_id = ReceiverStateMachine.get_current_transfer_id()
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     frame_b64 = data.get('frame')
 
     if not frame_b64:
@@ -434,15 +472,15 @@ def eye_verify_frame():
             "quality_error": True,
             "message": str(qe)
         }), 422
-    except Exception as e:
-        return jsonify({"success": False, "error": f"Eye detection error: {str(e)}"}), 500
+    except Exception:
+        current_app.logger.exception("Biometric verification frame detection error")
+        return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
     finally:
         img_bgr = None
         del img_bgr
 
-    # Liveness check
-    session_key = session.sid if hasattr(session, 'sid') else transfer_id
-    tracker = get_liveness_tracker(session_key)
+    # Liveness check (scoped per browser session + transfer)
+    tracker = get_liveness_tracker(_get_tracker_key(transfer_id))
     liveness_status = tracker.update(detection["ear"], detection["left_eye"])
 
     # If liveness challenge is not yet passed, prompt user to blink
@@ -536,7 +574,7 @@ def view_data():
             status="SUCCESS",
             details=f"Decrypted and displayed {len(df)} records from {transfer.original_filename} in browser",
             transfer_id=transfer_id,
-            ip_address=request.remote_addr or "127.0.0.1"
+            ip_address=get_client_ip()
         )
 
         return jsonify({
@@ -549,8 +587,11 @@ def view_data():
             "dec_time_ms": round(dec_time, 2),
             "download_excel_url": f"/download/decrypted-excel/{transfer_id}"
         })
-    except Exception as e:
-        return jsonify({"success": False, "error": f"Decryption failed: {str(e)}"}), 500
+    except ValueError:
+        return jsonify({"success": False, "error": "Ciphertext integrity verification failed (tampered or invalid data)."}), 500
+    except Exception:
+        current_app.logger.exception("Decryption/view-data error")
+        return jsonify({"success": False, "error": "Failed to decrypt file in memory."}), 500
     finally:
         db.close()
 
@@ -601,7 +642,7 @@ def download_decrypted_excel(transfer_id):
             status="SUCCESS",
             details=f"Downloaded decrypted Excel spreadsheet: {transfer.original_filename}",
             transfer_id=transfer_id,
-            ip_address=request.remote_addr or "127.0.0.1"
+            ip_address=get_client_ip()
         )
 
         return send_file(

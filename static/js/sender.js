@@ -196,7 +196,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: formData
             });
 
-            const data = await response.json();
+            const data = await window.parseJsonResponse(response);
 
             if (!data.success) {
                 showSenderAlert(`Encryption failed: ${data.error}`, 'danger');
