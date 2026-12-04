@@ -234,6 +234,7 @@ function initEnrollPage() {
                         body: JSON.stringify({
                             frames: burst.frames,
                             timestamps: burst.timestamps,
+                            client_trace: burst.client_trace || null,
                             challenge_id: currentChallenge.id,
                             burst: true,
                             mirrored: false

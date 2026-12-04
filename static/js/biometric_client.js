@@ -177,11 +177,12 @@ export function drawGuideOverlay(overlayCanvas, metrics, mirrorPreview = true, s
  * up to 6s challenge window with live countdown, capturing 8-12 relevant frames + timestamps).
  */
 export class LiveChallengeSession {
-    constructor({ videoEl, capCanvas, overlayCanvas, challengeType, onStatus, onComplete, onError }) {
+    constructor({ videoEl, capCanvas, overlayCanvas, challengeType, livenessMode, onStatus, onComplete, onError }) {
         this.videoEl = videoEl;
         this.capCanvas = capCanvas;
         this.overlayCanvas = overlayCanvas;
         this.challengeType = challengeType || 'BLINK_ONCE';
+        this.livenessMode = livenessMode || 'strict';
         this.onStatus = onStatus || (() => {});
         this.onComplete = onComplete || (() => {});
         this.onError = onError || (() => {});
@@ -323,10 +324,11 @@ export class LiveChallengeSession {
             const ringColor = guidance ? '#f59e0b' : (this.challengeDone ? '#10b981' : '#38bdf8');
             drawGuideOverlay(this.overlayCanvas, metrics, true, ringColor);
 
-            // Record throttled raw frames (~12-14 FPS in ring buffer) for burst assembly
+            // Record full-window compact frames (~16 FPS, 384px JPEG 0.70, up to 30 frames) without subsampling
+            const eyeEar = Math.min(metrics.leftEar, metrics.rightEar);
             let capObj = null;
-            if (now - this.lastCaptureTs >= 70) {
-                capObj = captureRawJpeg(this.videoEl, this.capCanvas, 480, 0.78);
+            if (now - this.lastCaptureTs >= 60) {
+                capObj = captureRawJpeg(this.videoEl, this.capCanvas, 384, 0.70);
                 this.lastCaptureTs = now;
                 if (capObj) {
                     if (capObj.brightness < 30) guidance = guidance || 'Too dark — add light facing your face.';
@@ -334,16 +336,25 @@ export class LiveChallengeSession {
                     this.ringBuffer.push({
                         frame: capObj.dataUrl,
                         ts: Date.now(),
-                        ear: metrics.avgEar,
+                        ear: eyeEar,
+                        blinkBlend: metrics.blinkBlend,
                         yaw: metrics.yawDeg,
-                        frontalOpen: poseOk && metrics.avgEar >= (this.baselineEar || 0.22) * 0.85
+                        frontalOpen: poseOk && eyeEar >= (this.baselineEar || 0.22) * 0.85
                     });
-                    if (this.ringBuffer.length > 36) this.ringBuffer.shift();
+                    if (this.ringBuffer.length > 30) this.ringBuffer.shift();
                 }
             }
 
             if (guidance) {
-                this.onStatus({ phase: 'GUIDE', message: guidance, distance: distanceLabel, lighting: capObj ? (capObj.brightness < 30 ? 'Too Dark' : capObj.brightness > 230 ? 'Glare' : 'OK') : 'OK' });
+                this.onStatus({
+                    phase: 'GUIDE',
+                    message: guidance,
+                    ear: eyeEar,
+                    baselineEar: this.baselineEar,
+                    blinkDetected: this.blinksCount > 0,
+                    distance: distanceLabel,
+                    lighting: capObj ? (capObj.brightness < 30 ? 'Too Dark' : capObj.brightness > 230 ? 'Glare' : 'OK') : 'OK'
+                });
                 this.rafId = requestAnimationFrame(() => this._tick());
                 return;
             }
@@ -352,19 +363,36 @@ export class LiveChallengeSession {
             if (this.baselineEar === null) {
                 if (!this.calibStartTs) this.calibStartTs = now;
                 if (!poseOk) {
-                    this.onStatus({ phase: 'CALIBRATE', message: 'Face found — look straight and keep eyes open for a second.', distance: distanceLabel, lighting: 'OK' });
+                    this.onStatus({
+                        phase: 'CALIBRATE',
+                        message: 'Face found — look straight and keep eyes open for a second.',
+                        ear: eyeEar,
+                        baselineEar: null,
+                        distance: distanceLabel,
+                        lighting: 'OK'
+                    });
                     this.rafId = requestAnimationFrame(() => this._tick());
                     return;
                 }
-                if (metrics.blinkBlend < 0.30 && metrics.avgEar > 0.13) {
-                    this.calibrationEars.push(metrics.avgEar);
+                if (metrics.blinkBlend < 0.30 && eyeEar > 0.13) {
+                    this.calibrationEars.push(eyeEar);
                 }
                 if (now - this.calibStartTs >= 900 && this.calibrationEars.length >= 6) {
                     const sorted = [...this.calibrationEars].sort((a, b) => a - b);
                     this.baselineEar = Math.max(0.14, Math.min(0.45, sorted[Math.floor(sorted.length * 0.5)]));
                     this.challengeStartTs = now;
+                    if (this.livenessMode === 'off') {
+                        this.challengeDone = true;
+                    }
                 } else {
-                    this.onStatus({ phase: 'CALIBRATE', message: 'Face found — keep eyes open for a second...', distance: distanceLabel, lighting: 'OK' });
+                    this.onStatus({
+                        phase: 'CALIBRATE',
+                        message: 'Face found — keep eyes open for a second...',
+                        ear: eyeEar,
+                        baselineEar: null,
+                        distance: distanceLabel,
+                        lighting: 'OK'
+                    });
                     this.rafId = requestAnimationFrame(() => this._tick());
                     return;
                 }
@@ -378,10 +406,10 @@ export class LiveChallengeSession {
             if (!this.challengeDone) {
                 if (this.challengeType === 'BLINK_ONCE' || this.challengeType === 'BLINK_TWICE') {
                     const targetBlinks = this.challengeType === 'BLINK_TWICE' ? 2 : 1;
-                    const drop = this.baselineEar * 0.75;
-                    const rec = this.baselineEar * 0.90;
-                    const closedNow = metrics.avgEar < drop || metrics.blinkBlend >= 0.45;
-                    const openNow = metrics.avgEar >= rec && metrics.blinkBlend < 0.25;
+                    const drop = this.baselineEar * 0.82;
+                    const rec = this.baselineEar * 0.85;
+                    const closedNow = eyeEar < drop || metrics.blinkBlend >= 0.50;
+                    const openNow = eyeEar >= rec && metrics.blinkBlend < 0.30;
 
                     if (this.blinkPhase === 'OPEN' && closedNow) {
                         this.blinkPhase = 'CLOSED';
@@ -392,45 +420,50 @@ export class LiveChallengeSession {
                             this.challengeDone = true;
                         }
                     }
-                    const hint = this.challengeType === 'BLINK_TWICE'
-                        ? `Blink naturally twice (${this.blinksCount}/2)`
-                        : 'Now blink naturally once';
+                    const blinkJustDetected = this.blinkPhase === 'CLOSED' || this.blinksCount > 0;
+                    const hint = blinkJustDetected
+                        ? `Blink detected! (${this.blinksCount}/${targetBlinks})`
+                        : (this.challengeType === 'BLINK_TWICE'
+                            ? `Blink naturally twice (${this.blinksCount}/2)`
+                            : 'Now blink naturally once');
                     this.onStatus({
                         phase: 'CHALLENGE',
                         message: `${hint} (${remaining}s left)`,
                         countdown: remaining,
+                        ear: eyeEar,
+                        baselineEar: this.baselineEar,
+                        blinkDetected: blinkJustDetected,
                         distance: distanceLabel,
                         lighting: 'OK'
                     });
                 } else if (this.challengeType === 'TURN_LEFT') {
                     if (metrics.yawDeg >= 11) this.turnPeakReached = true;
-                    if (this.turnPeakReached && Math.abs(metrics.yawDeg) <= 13 && metrics.avgEar >= this.baselineEar * 0.85) {
+                    if (this.turnPeakReached && Math.abs(metrics.yawDeg) <= 13 && eyeEar >= this.baselineEar * 0.85) {
                         this.challengeDone = true;
                     }
                     const hint = this.turnPeakReached
                         ? 'Turn detected — look straight at the camera'
                         : 'Turn your head slightly left, then look straight';
-                    this.onStatus({ phase: 'CHALLENGE', message: `${hint} (${remaining}s left)`, countdown: remaining, distance: distanceLabel, lighting: 'OK' });
+                    this.onStatus({ phase: 'CHALLENGE', message: `${hint} (${remaining}s left)`, countdown: remaining, ear: eyeEar, baselineEar: this.baselineEar, distance: distanceLabel, lighting: 'OK' });
                 } else if (this.challengeType === 'TURN_RIGHT') {
                     if (metrics.yawDeg <= -11) this.turnPeakReached = true;
-                    if (this.turnPeakReached && Math.abs(metrics.yawDeg) <= 13 && metrics.avgEar >= this.baselineEar * 0.85) {
+                    if (this.turnPeakReached && Math.abs(metrics.yawDeg) <= 13 && eyeEar >= this.baselineEar * 0.85) {
                         this.challengeDone = true;
                     }
                     const hint = this.turnPeakReached
                         ? 'Turn detected — look straight at the camera'
                         : 'Turn your head slightly right, then look straight';
-                    this.onStatus({ phase: 'CHALLENGE', message: `${hint} (${remaining}s left)`, countdown: remaining, distance: distanceLabel, lighting: 'OK' });
+                    this.onStatus({ phase: 'CHALLENGE', message: `${hint} (${remaining}s left)`, countdown: remaining, ear: eyeEar, baselineEar: this.baselineEar, distance: distanceLabel, lighting: 'OK' });
                 }
 
                 if (!this.challengeDone && elapsedChall >= windowSec) {
-                    // Hand captured burst to server if enough frames were buffered (server-side fallback verification)
                     if (this.ringBuffer.length >= 6) {
-                        const step = Math.max(1, Math.floor(this.ringBuffer.length / 10));
-                        const sampled = this.ringBuffer.filter((_, idx) => idx % step === 0).slice(-12);
+                        const fullSet = this.ringBuffer.slice(-30);
                         this.stop();
                         this.onComplete({
-                            frames: sampled.map(x => x.frame),
-                            timestamps: sampled.map(x => x.ts),
+                            frames: fullSet.map(x => x.frame),
+                            timestamps: fullSet.map(x => x.ts),
+                            client_trace: fullSet.map(x => ({ ts: x.ts, ear: Number(x.ear.toFixed(4)), blink_blend: Number((x.blinkBlend || 0).toFixed(4)) })),
                             burst: true,
                             mirrored: false
                         });
@@ -441,20 +474,26 @@ export class LiveChallengeSession {
                     return;
                 }
             } else {
-                // Collect 6-8 crisp open frontal frames after challenge completion for reliable identity matching
-                this.onStatus({ phase: 'SETTLING', message: 'Prompt confirmed! Hold still looking straight...', distance: distanceLabel, lighting: 'OK' });
-                if (capObj && poseOk && metrics.avgEar >= this.baselineEar * 0.88) {
-                    this.postChallengeFrames.push({ frame: capObj.dataUrl, ts: Date.now() });
+                // Collect crisp open frontal recovery frames, then upload FULL window (no subsampling!)
+                this.onStatus({
+                    phase: 'SETTLING',
+                    message: this.livenessMode === 'off' ? 'Capturing open frontal frames...' : 'Blink detected! Hold steady looking straight...',
+                    ear: eyeEar,
+                    baselineEar: this.baselineEar,
+                    blinkDetected: this.blinksCount > 0,
+                    distance: distanceLabel,
+                    lighting: 'OK'
+                });
+                if (capObj && poseOk && eyeEar >= this.baselineEar * 0.85) {
+                    this.postChallengeFrames.push({ frame: capObj.dataUrl, ts: Date.now(), ear: eyeEar, blinkBlend: metrics.blinkBlend });
                 }
                 if (this.postChallengeFrames.length >= 6 || ((now - this.challengeStartTs) / 1000.0 > windowSec + 1.2 && this.postChallengeFrames.length >= 3)) {
-                    // Build 10-12 frame burst: up to 5 frames from challenge window + crisp post-challenge frames
-                    const windowSlice = this.ringBuffer.slice(Math.max(0, this.ringBuffer.length - 12), Math.max(0, this.ringBuffer.length - this.postChallengeFrames.length));
-                    const pre = windowSlice.filter((_, idx) => idx % Math.max(1, Math.floor(windowSlice.length / 5)) === 0).slice(0, 5);
-                    const combined = [...pre, ...this.postChallengeFrames.slice(0, 7)].slice(-12);
+                    const combined = this.ringBuffer.slice(-30);
                     this.stop();
                     this.onComplete({
                         frames: combined.map(x => x.frame),
                         timestamps: combined.map(x => x.ts),
+                        client_trace: combined.map(x => ({ ts: x.ts, ear: Number(x.ear.toFixed(4)), blink_blend: Number((x.blinkBlend || 0).toFixed(4)) })),
                         burst: true,
                         mirrored: false
                     });

@@ -291,9 +291,10 @@ class EyeDetector:
                     avg_ear = float((left_ear + right_ear) / 2.0)
 
                     # Incorporate MediaPipe eye-blink blendshapes when available for reliable real-webcam blinks
+                    blink_score = 0.0
                     if getattr(result, "face_blendshapes", None) and len(result.face_blendshapes) > 0:
                         blend = {b.category_name: b.score for b in result.face_blendshapes[0]}
-                        blink_score = max(blend.get("eyeBlinkLeft", 0.0), blend.get("eyeBlinkRight", 0.0))
+                        blink_score = float(max(blend.get("eyeBlinkLeft", 0.0), blend.get("eyeBlinkRight", 0.0)))
                         if blink_score >= 0.45:
                             avg_ear = min(avg_ear, 0.14)
 
@@ -365,6 +366,7 @@ class EyeDetector:
                         "ear": avg_ear,
                         "left_ear": float(left_ear),
                         "right_ear": float(right_ear),
+                        "blink_score": round(blink_score, 3),
                         "left_iris": iris_center_l,
                         "right_iris": iris_center_r,
                         "left_eye_pts": left_eye_pts,

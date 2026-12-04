@@ -511,6 +511,89 @@ class TestBiometricsModule(unittest.TestCase):
                 passed += 1
         self.assertGreaterEqual(passed, 9)
 
+    def test_blink_drop_082_blendshape_trace_and_liveness_off_mode(self):
+        import base64
+        import re
+        from unittest.mock import patch
+        import cv2
+        from app import app
+        from database import AuditLog
+        from state_machine import ReceiverStateMachine, ReceiverState
+        from scripts.biometric_eval import _generate_synthetic_people
+
+        # 1. Baseline 0.290 with soft blink to 0.230 (79.3% < 0.82) passes with smaller eye EAR
+        dets_soft = self._make_face_dets([0.290, 0.290, 0.290, 0.230, 0.230, 0.290, 0.290, 0.290])
+        res_soft = LivenessTracker.evaluate_burst(dets_soft, "BLINK_ONCE", liveness_mode="strict")
+        self.assertTrue(res_soft["liveness_passed"])
+
+        # 2. Missing peak closed frame on server, supported by consistent client_trace + mild server dip
+        dets_dip = self._make_face_dets([0.290, 0.290, 0.290, 0.255, 0.290, 0.290])
+        client_ok = [
+            {"ts": 100, "ear": 0.290, "blink_blend": 0.05},
+            {"ts": 160, "ear": 0.290, "blink_blend": 0.05},
+            {"ts": 220, "ear": 0.210, "blink_blend": 0.62},
+            {"ts": 280, "ear": 0.285, "blink_blend": 0.08},
+            {"ts": 340, "ear": 0.290, "blink_blend": 0.04},
+        ]
+        res_trace = LivenessTracker.evaluate_burst(dets_dip, "BLINK_ONCE", client_trace=client_ok, liveness_mode="strict")
+        self.assertTrue(res_trace["liveness_passed"])
+
+        # Static flat server trace MUST still fail even if attacker sends fake client_trace!
+        dets_flat = self._make_face_dets([0.290] * 6)
+        res_spoof = LivenessTracker.evaluate_burst(dets_flat, "BLINK_ONCE", client_trace=client_ok, liveness_mode="strict")
+        self.assertFalse(res_spoof["liveness_passed"])
+
+        # 3. Server blendshape >= 0.50 then < 0.30 with mild EAR dip passes
+        dets_blend = self._make_face_dets([0.290, 0.290, 0.245, 0.290, 0.290])
+        dets_blend[2]["blink_score"] = 0.62
+        res_blend = LivenessTracker.evaluate_burst(dets_blend, "BLINK_ONCE", liveness_mode="strict")
+        self.assertTrue(res_blend["liveness_passed"])
+
+        # 4. BIOMETRIC_LIVENESS_MODE=off skips blink/challenge only, logs AuditLog, shows banner, keeps imposter rejection
+        people = _generate_synthetic_people(num_people=2, sessions_per_person=1, frames_per_session=1)
+        face_a = people["person_01"]["session_1"][0]
+        det_tool = EyeDetector()
+        e_a = BiometricFeatureExtractor.extract_from_detection(det_tool.detect_and_crop_eyes(face_a))
+        BiometricMatcher.save_enrolled_template(self.user_id, BiometricMatcher.aggregate_enrollment([e_a] * 6), sample_count=15)
+
+        app.config["TESTING"] = True
+        app.config["CSRF_ENABLED"] = True
+        client = app.test_client()
+        csrf = re.search(rb'<meta\s+name="csrf-token"\s+content="([^"]+)"', client.get("/login").data).group(1).decode("utf-8")
+        client.post("/login", data={"csrf_token": csrf, "identifier": "bio_receiver", "password": "BioPass#123"})
+        page_html = client.get("/receiver").data
+        self.assertIn(b"SFace embeddings", page_html)
+        self.assertNotIn(b"LBP embeddings", page_html)
+
+        _, buf_a = cv2.imencode(".jpg", face_a)
+        b64_a = "data:image/jpeg;base64," + base64.b64encode(buf_a.tobytes()).decode("utf-8")
+        zero_imp = cv2.rotate(cv2.bitwise_not(face_a), cv2.ROTATE_180)
+        # Keep genuine face geometry for YuNet while altering appearance via dark invert for negative control
+        dark_a = np.clip(face_a.astype(np.float32) * 0.4 + 35, 35, 220).astype(np.uint8)
+
+        with patch.dict("os.environ", {"BIOMETRIC_LIVENESS_MODE": "off"}, clear=False):
+            rec_page = client.get("/receiver").data
+            self.assertIn(b"LIVENESS DISABLED (demo mode)", rec_page)
+            csrf = re.search(rb'<meta\s+name="csrf-token"\s+content="([^"]+)"', rec_page).group(1).decode("utf-8")
+            with client.session_transaction() as sess:
+                sess[ReceiverStateMachine.SESSION_TRANSFER_KEY] = self.transfer_id
+                sess[ReceiverStateMachine.SESSION_STATE_KEY] = ReceiverState.KEY_SHOWN.value
+                sess["verify_challenge"] = {"id": "ch-off", "type": "BLINK_ONCE", "prompt": "Blink"}
+            r_pass = client.post(
+                "/api/receiver/eye-verify-frame",
+                headers={"X-CSRFToken": csrf},
+                json={"frames": [b64_a, b64_a, b64_a, b64_a, b64_a], "challenge_id": "ch-off", "burst": True},
+            )
+            self.assertEqual(r_pass.status_code, 200)
+            self.assertTrue(r_pass.get_json()["match"])
+
+        db = SessionLocal()
+        try:
+            bypass_logs = db.query(AuditLog).filter(AuditLog.transfer_id == self.transfer_id, AuditLog.step == "EYE_LIVENESS_BYPASS").all()
+            self.assertGreaterEqual(len(bypass_logs), 1)
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

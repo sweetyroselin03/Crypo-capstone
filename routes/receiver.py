@@ -368,7 +368,7 @@ def _handle_verification_request(uid: int, transfer_id: str | None, tracker: Liv
     Never trusts client-computed EAR, blink, or pose values.
     """
     data = request.get_json(silent=True) or {}
-    raw_frames = _extract_frames_from_request(data, max_batch=12)
+    raw_frames = _extract_frames_from_request(data, max_batch=30)
     if not raw_frames:
         return jsonify({"success": False, "error": "No camera frame provided"}), 400
 
@@ -376,7 +376,11 @@ def _handle_verification_request(uid: int, transfer_id: str | None, tracker: Liv
     timestamps = data.get("timestamps")
     if not isinstance(timestamps, list):
         timestamps = None
-    is_burst = bool(data.get("burst")) or len(raw_frames) >= 5
+    client_trace = data.get("client_trace")
+    if not isinstance(client_trace, list):
+        client_trace = None
+    liveness_mode = LivenessTracker.get_liveness_mode()
+    is_burst = bool(data.get("burst")) or len(raw_frames) >= 5 or liveness_mode == "off"
 
     active_ch = session.get(challenge_sess_key) or {"id": None, "type": "BLINK_ONCE"}
     req_ch_id = data.get("challenge_id")
@@ -435,8 +439,19 @@ def _handle_verification_request(uid: int, transfer_id: str | None, tracker: Liv
             detections,
             challenge_type=challenge_type,
             timestamps=timestamps,
+            client_trace=client_trace,
+            liveness_mode=liveness_mode,
             high_security=os.getenv("BIOMETRIC_HIGH_SECURITY", "0") == "1",
         )
+        if burst_res.get("liveness_bypassed"):
+            log_audit(
+                step="EYE_LIVENESS_BYPASS",
+                status="WARNING",
+                details="BIOMETRIC_LIVENESS_MODE=off skipped blink/challenge step (1:1 identity matching still enforced)",
+                transfer_id=transfer_id,
+                user_id=uid,
+                ip_address=get_client_ip(),
+            )
         if not burst_res["liveness_passed"]:
             replay_info = burst_res.get("replay_check") or {}
             if replay_info and not replay_info.get("passed", True):

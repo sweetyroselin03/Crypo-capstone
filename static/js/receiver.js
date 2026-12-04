@@ -481,6 +481,8 @@ function initReceiverPortal() {
     const verifyDistanceBadge = document.getElementById('verifyDistanceBadge');
     const verifyLightingBadge = document.getElementById('verifyLightingBadge');
     const verifyCountdownBadge = document.getElementById('verifyCountdownBadge');
+    const liveEarLabel = document.getElementById('liveEarLabel');
+    const liveEarBar = document.getElementById('liveEarBar');
     const eyeAttemptsLabel = document.getElementById('eyeAttemptsLabel');
     const verifyFeedback = document.getElementById('verifyFeedback');
     const startVerifyBtn = document.getElementById('startVerifyBtn');
@@ -505,6 +507,8 @@ function initReceiverPortal() {
         await startCamera(verifyVideo);
         if (simScoreLabel) simScoreLabel.textContent = '0.00%';
         if (simMeterBar) simMeterBar.style.width = '0%';
+        if (liveEarLabel) liveEarLabel.textContent = '-';
+        if (liveEarBar) liveEarBar.style.width = '0%';
         if (verifyCountdownBadge) verifyCountdownBadge.style.display = 'none';
         const ch = await ensureChallenge().catch(() => null);
         if (ch && livenessPrompt) {
@@ -523,15 +527,27 @@ function initReceiverPortal() {
         startVerifyBtn.innerHTML = ICONS.spinner + '<span>Checking Liveness...</span>';
         verifyFeedback.textContent = ch.prompt;
 
+        const livenessMode = (window.RECEIVER_INIT && window.RECEIVER_INIT.livenessMode) || 'strict';
         if (challengeSession) challengeSession.stop();
         challengeSession = new LiveChallengeSession({
             videoEl: verifyVideo,
             capCanvas: verifyCanvas,
             overlayCanvas: verifyOverlayCanvas,
             challengeType: ch.type,
+            livenessMode,
             onStatus: (st) => {
-                livenessPrompt.innerHTML = `<strong>${escapeHtml(ch.prompt)}</strong>`;
+                livenessPrompt.innerHTML = st.blinkDetected
+                    ? `<strong>Blink detected!</strong> ${escapeHtml(st.message)}`
+                    : `<strong>${escapeHtml(ch.prompt)}</strong>`;
                 verifyFeedback.textContent = st.message;
+                if (liveEarLabel && st.ear !== undefined) {
+                    const baseTxt = st.baselineEar ? ` / base ${st.baselineEar.toFixed(3)}` : '';
+                    liveEarLabel.textContent = `${st.ear.toFixed(3)}${baseTxt}${st.blinkDetected ? ' (Blink detected!)' : ''}`;
+                }
+                if (liveEarBar && st.ear !== undefined) {
+                    const pct = Math.max(0, Math.min(100, Math.round((st.ear / 0.36) * 100)));
+                    liveEarBar.style.width = `${pct}%`;
+                }
                 if (verifyCountdownBadge) {
                     if (st.countdown !== undefined) {
                         verifyCountdownBadge.style.display = 'inline-flex';
@@ -565,6 +581,7 @@ function initReceiverPortal() {
                         body: JSON.stringify({
                             frames: burst.frames,
                             timestamps: burst.timestamps,
+                            client_trace: burst.client_trace || null,
                             challenge_id: ch.id,
                             burst: true,
                             mirrored: false

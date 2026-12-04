@@ -202,6 +202,11 @@
             <span class="badge badge-warning">State: KEY_SHOWN</span>
         </div>
         <div class="panel-body">
+            {% if biometric_liveness_mode == 'off' %}
+            <div class="alert-box alert-warning" role="status" style="margin-bottom: var(--space-3);">
+                <strong>LIVENESS DISABLED (demo mode):</strong> Blink/challenge check is bypassed (`BIOMETRIC_LIVENESS_MODE=off`); 1:1 SFace identity matching remains active.
+            </div>
+            {% endif %}
             <p class="text-muted">Look at your webcam and complete the server-assigned liveness prompt (natural blink or slight head turn). Your identity is verified strictly 1:1 against your logged-in account's encrypted prototypes. Three failed attempts lock this transfer for 15 minutes.</p>
 
             <div class="biometric-viewport-container">
@@ -233,6 +238,16 @@
                         <span class="badge badge-outline" id="verifyDistanceBadge">Distance: Ready</span>
                         <span class="badge badge-outline" id="verifyLightingBadge">Lighting: Ready</span>
                         <span class="badge badge-info" id="verifyCountdownBadge" style="display: none;">6s</span>
+                    </div>
+
+                    <div class="match-meter-box" style="margin: var(--space-2) 0;">
+                        <div class="meter-label">
+                            <span>Live Eye EAR:</span>
+                            <strong id="liveEarLabel" class="mono">-</strong>
+                        </div>
+                        <div class="meter-bar-container">
+                            <div class="meter-bar" id="liveEarBar" style="width: 0%;"></div>
+                        </div>
                     </div>
 
                     <div class="attempts-indicator" id="eyeAttemptsLabel" aria-live="polite">Verification Attempts Left: 3</div>
@@ -279,7 +294,8 @@
 <script>
     window.RECEIVER_INIT = {
         selectedTransferId: {{ (selected_transfer.id if selected_transfer else '')|tojson }},
-        biometricDebug: {{ 'true' if biometric_debug else 'false' }}
+        biometricDebug: {{ 'true' if biometric_debug else 'false' }},
+        livenessMode: {{ biometric_liveness_mode|tojson }}
     };
 </script>
 <script type="module" src="{{ url_for('static', filename='js/receiver.js') }}"></script>

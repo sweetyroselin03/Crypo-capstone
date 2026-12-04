@@ -113,12 +113,16 @@ def security_before_request():
 
 @app.context_processor
 def inject_template_globals():
+    liveness_mode = os.getenv("BIOMETRIC_LIVENESS_MODE", "strict").strip().lower()
+    if liveness_mode not in ("strict", "relaxed", "off"):
+        liveness_mode = "strict"
     return {
         "csrf_token": get_csrf_token,
         "current_user": getattr(g, "current_user", None),
         "is_biometric_enrolled": getattr(g, "is_biometric_enrolled", False),
         "max_upload_mb": _get_max_upload_mb(),
         "biometric_debug": os.getenv("BIOMETRIC_DEBUG", "0") == "1",
+        "biometric_liveness_mode": liveness_mode,
     }
 
 
