@@ -1,6 +1,10 @@
 import os
+import mimetypes
 import secrets
 import warnings
+
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("application/javascript", ".mjs")
 from flask import Flask, render_template, jsonify, request, g
 from werkzeug.middleware.proxy_fix import ProxyFix
 from database import init_db, get_encrypted_dir, get_qrcodes_dir, log_audit, get_client_ip

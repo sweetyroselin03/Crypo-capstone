@@ -462,10 +462,21 @@ def _handle_verification_request(uid: int, transfer_id: str | None, tracker: Liv
 
         open_dets = burst_res["open_detections"][:10]
         if len(open_dets) < 3:
+            turned = any(abs((d.get("head_pose") or {}).get("yaw_deg", 0.0)) > 15.0 for d in detections)
+            eyes_shut = sum(1 for d in detections if float(d.get("ear", 0.25)) < 0.19) > (len(detections) // 2)
+            msg = (
+                "Face turned too far — look straight at the camera after blinking."
+                if turned
+                else (
+                    "Eyes closed — keep your eyes open and look straight after blinking."
+                    if eyes_shut
+                    else "Hold steady looking straight at the camera after completing the prompt."
+                )
+            )
             return jsonify({
                 "success": False,
                 "quality_error": True,
-                "message": "Hold steady looking straight at the camera after completing the prompt.",
+                "message": msg,
             }), 422
         embs = [BiometricFeatureExtractor.extract_from_detection(d) for d in open_dets]
     else:

@@ -50,7 +50,8 @@ The application will be available at **`http://127.0.0.1:5000`**.
 - `DEMO_MODE`: Set to `1` to seed one demo `sender` and one demo `receiver` when the `users` table is empty (reads `DEMO_SENDER_PASSWORD` and `DEMO_RECEIVER_PASSWORD` from env vars; never uses hard-coded passwords).
 - `PORT`: Server listening port (defaults to `5000`).
 - `FLASK_DEBUG`: Set to `1` only for local debugging (defaults to `0`).
-- `BIOMETRIC_THRESHOLD`: Cosine similarity threshold for SFace 1:1 face verification (default `0.48`; calibrate with `scripts/biometric_eval.py`).
+- `BIOMETRIC_THRESHOLD`: Cosine similarity threshold for SFace 1:1 face verification (default `0.40`; calibrate with `scripts/biometric_eval.py`).
+- `BIOMETRIC_CHALLENGES`: Comma-separated liveness challenges (default `BLINK_ONCE`; optionally add `BLINK_TWICE,TURN_LEFT,TURN_RIGHT`).
 - `BIOMETRIC_DEBUG`: Set to `1` only in local development to enable `/receiver/debug` telemetry and the live similarity meter (defaults to `0`, returning `404` otherwise).
 - `BIOMETRIC_HIGH_SECURITY`: Set to `1` to exclude single-blink challenges and require double-blink or head-turn prompts.
 
@@ -165,7 +166,8 @@ Because this full-stack Python Flask application bundles MediaPipe + OpenCV (>25
 | `FLASK_ENV` | Recommended | `production` |
 | `FLASK_DEBUG` | Recommended | `0` |
 | `SESSION_COOKIE_SECURE` | Recommended | `1` (defaults to `1` in production; both Vercel and Render serve HTTPS) |
-| `BIOMETRIC_THRESHOLD` | Recommended | Calibrated SFace cosine similarity threshold (default `0.48`). Set from `scripts/biometric_eval.py`. |
+| `BIOMETRIC_THRESHOLD` | Recommended | Calibrated SFace cosine similarity threshold (default `0.40`). Set from `scripts/biometric_eval.py`. |
+| `BIOMETRIC_CHALLENGES` | Optional | Allowed liveness challenges (default `BLINK_ONCE`). |
 | `BIOMETRIC_DEBUG` | Optional | Set `0` in production (returns `404` for `/receiver/debug` and hides similarity meter). |
 | `DATA_DIR` | Optional (Persistence) | Path to mounted Render Persistent Disk (e.g., `/var/data`) for encrypted `.enc` and QR files (defaults to `./data`). |
 

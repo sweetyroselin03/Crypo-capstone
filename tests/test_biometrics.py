@@ -479,6 +479,38 @@ class TestBiometricsModule(unittest.TestCase):
         self.assertEqual(r_nb.status_code, 400)
         self.assertTrue(r_nb.get_json().get("liveness_failed"))
 
+    def test_default_challenge_threshold_and_lighting_runs(self):
+        from unittest.mock import patch
+        import cv2
+        from scripts.biometric_eval import _generate_synthetic_people
+
+        with patch.dict("os.environ", {"BIOMETRIC_CHALLENGES": ""}, clear=False):
+            self.assertEqual(LivenessTracker.pick_random_challenge(), "BLINK_ONCE")
+        with patch.dict("os.environ", {"BIOMETRIC_CHALLENGES": "TURN_LEFT"}, clear=False):
+            self.assertEqual(LivenessTracker.pick_random_challenge(), "TURN_LEFT")
+        self.assertAlmostEqual(BiometricMatcher.DEFAULT_SIMILARITY_THRESHOLD, 0.40, places=2)
+        self.assertAlmostEqual(BiometricMatcher.MIN_CONSENSUS_FRACTION, 0.45, places=2)
+
+        people = _generate_synthetic_people(num_people=2, sessions_per_person=1, frames_per_session=1)
+        face_a = people["person_01"]["session_1"][0]
+        det_tool = EyeDetector()
+        d_enroll = det_tool.detect_and_crop_eyes(face_a)
+        e_enroll = BiometricFeatureExtractor.extract_from_detection(d_enroll)
+        protos = BiometricMatcher.aggregate_enrollment([e_enroll] * 6)
+        BiometricMatcher.save_enrolled_template(self.user_id, protos, sample_count=15)
+
+        passed = 0
+        for run in range(10):
+            gain = 0.70 + 0.06 * run
+            bias = -15 + 3 * run
+            probe = np.clip(face_a.astype(np.float32) * gain + bias, 0, 255).astype(np.uint8)
+            d_p = det_tool.detect_and_crop_eyes(probe)
+            e_p = BiometricFeatureExtractor.extract_from_detection(d_p)
+            res = BiometricMatcher.verify_live_burst(self.user_id, [e_p] * 4, transfer_id=self.transfer_id)
+            if res["match"]:
+                passed += 1
+        self.assertGreaterEqual(passed, 9)
+
 
 if __name__ == "__main__":
     unittest.main()

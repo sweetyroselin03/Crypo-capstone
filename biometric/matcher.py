@@ -12,8 +12,8 @@ class BiometricMatcher:
     1:N duplicate-identity enrollment guard, and per-attempt lockout engine.
     """
 
-    DEFAULT_SIMILARITY_THRESHOLD = 0.48  # Calibrated SFace threshold (overridden by BIOMETRIC_THRESHOLD env)
-    MIN_CONSENSUS_FRACTION = 0.60        # >= 60% of valid open frames in burst must meet threshold
+    DEFAULT_SIMILARITY_THRESHOLD = 0.40  # Calibrated SFace threshold (overridden by BIOMETRIC_THRESHOLD env)
+    MIN_CONSENSUS_FRACTION = 0.45        # >= 45% of valid open frames in burst must meet threshold (min 3 frames)
     MAX_FAILED_ATTEMPTS = 3
     LOCKOUT_DURATION_SECONDS = 900.0     # 15 minutes
 
@@ -399,9 +399,9 @@ class BiometricMatcher:
                     user_id=user_id,
                 )
 
-            msg = "Biometric mismatch: Live scan does not match your enrolled identity."
+            msg = "Verification failed (score too low): Live scan does not match your enrolled identity."
             if locked:
-                msg = "Biometric mismatch: Maximum attempts exceeded. Transfer locked for 15 minutes."
+                msg = "Verification failed (score too low): Maximum attempts exceeded. Transfer locked for 15 minutes."
             elif transfer is not None:
                 msg += f" {attempts_left} attempt(s) remaining."
 

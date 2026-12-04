@@ -13,7 +13,7 @@ let landmarkerPromise = null;
 
 export async function getClientFaceLandmarker() {
     if (landmarkerPromise) return landmarkerPromise;
-    landmarkerPromise = (async () => {
+    const loader = (async () => {
         const mod = await import('/static/vendor/mediapipe/vision_bundle.mjs');
         const vision = await mod.FilesetResolver.forVisionTasks('/static/vendor/mediapipe/wasm');
         return await mod.FaceLandmarker.createFromOptions(vision, {
@@ -41,6 +41,8 @@ export async function getClientFaceLandmarker() {
             return null;
         }
     });
+    const timeoutFallback = new Promise((resolve) => setTimeout(() => resolve(null), 6000));
+    landmarkerPromise = Promise.race([loader, timeoutFallback]);
     return landmarkerPromise;
 }
 
@@ -199,6 +201,7 @@ export class LiveChallengeSession {
         this.postChallengeFrames = [];
         this.challengeDone = false;
         this.lastCaptureTs = 0;
+        this.detectErrors = 0;
 
         this._onVisChange = () => {
             if (!document.hidden && !this.stopped && !this.rafId) {
@@ -273,8 +276,15 @@ export class LiveChallengeSession {
             let res = null;
             try {
                 res = this.landmarker.detectForVideo(this.videoEl, now);
+                this.detectErrors = 0;
             } catch (_) {
                 res = null;
+                this.detectErrors++;
+                if (this.detectErrors >= 5) {
+                    this.rafId = null;
+                    this._fallbackBurst();
+                    return;
+                }
             }
 
             if (elapsedWarmup < 1000) {
@@ -413,9 +423,21 @@ export class LiveChallengeSession {
                 }
 
                 if (!this.challengeDone && elapsedChall >= windowSec) {
-                    // Timeout at window end — submit whatever ring buffer we captured OR notify window expired cleanly
+                    // Hand captured burst to server if enough frames were buffered (server-side fallback verification)
+                    if (this.ringBuffer.length >= 6) {
+                        const step = Math.max(1, Math.floor(this.ringBuffer.length / 10));
+                        const sampled = this.ringBuffer.filter((_, idx) => idx % step === 0).slice(-12);
+                        this.stop();
+                        this.onComplete({
+                            frames: sampled.map(x => x.frame),
+                            timestamps: sampled.map(x => x.ts),
+                            burst: true,
+                            mirrored: false
+                        });
+                        return;
+                    }
                     this.stop();
-                    this.onError('Liveness prompt timed out (6s). Click Retry and perform the prompt naturally.');
+                    this.onError('Not blinking or no face detected in 6s window. Click Retry and blink naturally.');
                     return;
                 }
             } else {
