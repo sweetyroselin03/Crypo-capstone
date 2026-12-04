@@ -159,6 +159,50 @@ class TestBiometricsModule(unittest.TestCase):
         self.assertTrue(res3["locked"])
         self.assertEqual(res3["attempts_left"], 0)
 
+    def test_clahe_cross_subject_rejection(self):
+        """
+        Ensures CLAHE luminance normalization does not cause different individuals'
+        eyes to falsely match above 0.90, while shifted/lit captures of the same eye match.
+        """
+        def make_eye(brow_y, brow_curve, iris_r, eye_h, tone, shift_x=0, shift_y=0):
+            import cv2
+            img = np.full((64, 64), tone, dtype=np.uint8)
+            pts = np.array(
+                [[10 + shift_x, brow_y + shift_y], [32 + shift_x, brow_y - brow_curve + shift_y], [54 + shift_x, brow_y + shift_y]],
+                dtype=np.int32,
+            )
+            cv2.polylines(img, [pts], False, 40, 4)
+            cv2.ellipse(img, (32 + shift_x, 36 + shift_y), (20, eye_h), 0, 0, 360, 230, -1)
+            cv2.ellipse(img, (32 + shift_x, 36 + shift_y), (20, eye_h), 0, 0, 360, 50, 2)
+            cv2.circle(img, (32 + shift_x, 36 + shift_y), iris_r, 85, -1)
+            cv2.circle(img, (32 + shift_x, 36 + shift_y), max(3, iris_r // 2), 20, -1)
+            return EyeDetector.normalize_eye(img)
+
+        np.random.seed(7)
+        a1 = make_eye(14, 6, 10, 12, 170)
+        a2 = make_eye(14, 6, 10, 12, 165)
+        emb_a = BiometricFeatureExtractor.extract_embedding(a1, a2)
+        BiometricMatcher.save_enrolled_template(self.user_id, emb_a, sample_count=20)
+
+        same_a1 = make_eye(14, 6, 10, 12, 185, shift_x=1, shift_y=1)
+        same_a2 = make_eye(14, 6, 10, 12, 180, shift_x=-1, shift_y=1)
+        same_res = BiometricMatcher.verify_live_scan(
+            self.user_id,
+            BiometricFeatureExtractor.extract_embedding(same_a1, same_a2),
+            transfer_id=self.transfer_id,
+        )
+        self.assertTrue(same_res["match"])
+
+        other_b1 = make_eye(22, 0, 6, 6, 110)
+        other_b2 = make_eye(22, 0, 6, 6, 115)
+        other_res = BiometricMatcher.verify_live_scan(
+            self.user_id,
+            BiometricFeatureExtractor.extract_embedding(other_b1, other_b2),
+            transfer_id=self.transfer_id,
+        )
+        self.assertFalse(other_res["match"])
+        self.assertLess(other_res["similarity"], 0.75)
+
 
 if __name__ == "__main__":
     unittest.main()

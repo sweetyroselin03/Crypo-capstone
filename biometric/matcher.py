@@ -159,6 +159,17 @@ class BiometricMatcher:
                 template_record.nonce,
             )
 
+            if stored_embedding.shape != query_embedding.shape:
+                return {
+                    "match": False,
+                    "similarity": 0.0,
+                    "distance": 1.0,
+                    "threshold": threshold,
+                    "attempts_left": cls.MAX_FAILED_ATTEMPTS,
+                    "locked": False,
+                    "message": "Stored eye template uses an older feature version. Please reset and re-enroll your eyes once.",
+                }
+
             sim = float(np.dot(query_embedding, stored_embedding))
             sim = max(-1.0, min(1.0, sim))
             dist = float(1.0 - sim)

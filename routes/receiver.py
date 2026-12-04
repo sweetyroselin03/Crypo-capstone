@@ -226,6 +226,32 @@ def enroll_authorize_change():
 
     session["bio_change_pwd_ok"] = True
     session["bio_change_eye_ok"] = False
+
+    # Check if an existing stored template uses a legacy feature dimension so the user can upgrade smoothly
+    expected_dim = BiometricFeatureExtractor.extract_embedding(
+        np.zeros((64, 64), dtype=np.uint8),
+        np.zeros((64, 64), dtype=np.uint8),
+    ).shape
+    db = SessionLocal()
+    try:
+        tmpl = db.query(BiometricTemplate).filter(BiometricTemplate.user_id == g.current_user.id).first()
+        if tmpl:
+            try:
+                stored_emb = BiometricFeatureExtractor.decrypt_template(tmpl.encrypted_template, tmpl.nonce)
+                if stored_emb.shape != expected_dim:
+                    session["bio_change_eye_ok"] = True
+                    enrollment_buffers[g.current_user.id] = []
+                    get_enroll_liveness_tracker(g.current_user.id).reset(challenge_type="BLINK")
+                    return jsonify({
+                        "success": True,
+                        "legacy_upgrade": True,
+                        "message": "Password confirmed. Your existing template uses an older feature version and is unlocked for re-enrollment.",
+                    })
+            except Exception:
+                pass
+    finally:
+        db.close()
+
     tracker = get_profile_verify_tracker(g.current_user.id)
     tracker.reset(challenge_type="BLINK")
     return jsonify({"success": True, "message": "Password confirmed. Now verify your existing eyes with a natural blink."})

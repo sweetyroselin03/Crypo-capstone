@@ -12,10 +12,12 @@ from cryptography.hazmat.backends import default_backend
 class BiometricFeatureExtractor:
     """
     Extracts discriminative biometric feature embeddings from normalized periocular/iris regions.
+    All sub-descriptors are independently zero-mean centered and L2-normalized so CLAHE luminance
+    equalization cannot collapse distinct individuals to a high baseline cosine similarity.
     Uses:
-    1. Uniform Local Binary Pattern (LBP) spatial grid histograms.
-    2. Concentric iris annular ring statistics (radial gradient & density).
-    3. Multi-scale gradient orientation descriptors.
+    1. Zero-centered spatial Local Binary Pattern (LBP) grid histograms.
+    2. Zero-centered concentric iris annular ring profile (mean-subtracted radial curve).
+    3. Zero-centered multi-scale Sobel gradient orientation & spatial appearance descriptors.
     Outputs an L2-normalized 1D feature embedding vector.
     """
 
@@ -46,30 +48,43 @@ class BiometricFeatureExtractor:
 
         return lbp
 
+    @staticmethod
+    def _center_and_normalize(vec: np.ndarray) -> np.ndarray:
+        vec = vec.astype(np.float32)
+        if vec.size == 0:
+            return vec
+        vec = vec - float(np.mean(vec))
+        norm = float(np.linalg.norm(vec))
+        if norm > 1e-6:
+            vec = vec / norm
+        return vec
+
     @classmethod
     def _extract_lbp_grid_hist(cls, eye_crop: np.ndarray, grid_r: int = 4, grid_c: int = 4, bins: int = 16) -> np.ndarray:
         """
-        Extracts spatial histogram of LBP across a grid_r x grid_c grid.
+        Extracts zero-mean spatial histogram of LBP across a grid_r x grid_c grid.
         """
         lbp = cls._compute_lbp(eye_crop)
         h, w = lbp.shape
-        cell_h, cell_w = h // grid_r, w // grid_c
+        cell_h, cell_w = max(1, h // grid_r), max(1, w // grid_c)
         features = []
 
         for r in range(grid_r):
             for c in range(grid_c):
                 cell = lbp[r * cell_h:(r + 1) * cell_h, c * cell_w:(c + 1) * cell_w]
                 hist, _ = np.histogram(cell, bins=bins, range=(0, 256), density=False)
-                # Cell normalization
-                norm = np.linalg.norm(hist) + 1e-6
+                hist = hist.astype(np.float32)
+                # Zero-center per-cell histogram so uniform/CLAHE bin baselines do not correlate across subjects
+                hist = hist - float(np.mean(hist))
+                norm = float(np.linalg.norm(hist)) + 1e-6
                 features.append(hist / norm)
 
-        return np.concatenate(features)
+        return cls._center_and_normalize(np.concatenate(features))
 
     @classmethod
     def _extract_iris_ring_stats(cls, eye_crop: np.ndarray, rings: int = 8) -> np.ndarray:
         """
-        Extracts concentric annular statistics around the center of the eye crop.
+        Extracts zero-mean concentric radial profile differences around eye center.
         """
         h, w = eye_crop.shape
         cy, cx = h // 2, w // 2
@@ -78,71 +93,82 @@ class BiometricFeatureExtractor:
 
         max_radius = min(cx, cy) * 0.9
         radii = np.linspace(2, max_radius, rings + 1)
-        stats = []
+        ring_means = []
+        ring_stds = []
 
         for i in range(rings):
             mask = (distances >= radii[i]) & (distances < radii[i + 1])
             pixels = eye_crop[mask]
             if len(pixels) > 0:
-                stats.append(float(np.mean(pixels)) / 255.0)
-                stats.append(float(np.std(pixels)) / 128.0)
-                # Max and min contrast
-                stats.append(float(np.max(pixels) - np.min(pixels)) / 255.0)
+                ring_means.append(float(np.mean(pixels)) / 255.0)
+                ring_stds.append(float(np.std(pixels)) / 128.0)
             else:
-                stats.extend([0.0, 0.0, 0.0])
+                ring_means.append(0.0)
+                ring_stds.append(0.0)
 
-        return np.array(stats, dtype=np.float32)
+        means_arr = np.array(ring_means, dtype=np.float32)
+        stds_arr = np.array(ring_stds, dtype=np.float32)
+        return cls._center_and_normalize(np.concatenate([
+            means_arr - float(np.mean(means_arr)),
+            stds_arr - float(np.mean(stds_arr)),
+        ]))
 
     @classmethod
-    def _extract_spatial_blocks(cls, eye_crop: np.ndarray, grid=(4, 4)) -> np.ndarray:
+    def _extract_spatial_geometry(cls, eye_crop: np.ndarray) -> np.ndarray:
         """
-        Extracts regional mean and variance across spatial grid cells.
+        Captures spatial eyelid/brow/iris structure via zero-mean smoothed appearance
+        and directional Sobel gradient orientation grid histograms.
         """
+        # Smooth with sigma=1.4 so +/-2px webcam alignment jitter stays well above 0.90 for same person
+        blurred = cv2.GaussianBlur(eye_crop.astype(np.float32), (5, 5), 1.4)
+        small = cv2.resize(blurred, (8, 8), interpolation=cv2.INTER_AREA).flatten()
+        appearance_vec = cls._center_and_normalize(small)
+
+        gx = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)
+        mag = np.sqrt(gx * gx + gy * gy)
+        ang = (np.arctan2(gy, gx) * (180.0 / np.pi)) % 180.0
+
+        gh, gw = 4, 4
         h, w = eye_crop.shape
-        gh, gw = grid
         ch, cw = h // gh, w // gw
-        stats = []
+        hog_cells = []
         for r in range(gh):
             for c in range(gw):
-                block = eye_crop[r * ch:(r + 1) * ch, c * cw:(c + 1) * cw]
-                stats.append(float(np.mean(block)) / 255.0)
-                stats.append(float(np.std(block)) / 128.0)
-        return np.array(stats, dtype=np.float32)
+                cell_mag = mag[r * ch:(r + 1) * ch, c * cw:(c + 1) * cw]
+                cell_ang = ang[r * ch:(r + 1) * ch, c * cw:(c + 1) * cw]
+                hist, _ = np.histogram(cell_ang, bins=8, range=(0.0, 180.0), weights=cell_mag)
+                hist = hist.astype(np.float32)
+                hist = hist - float(np.mean(hist))
+                hog_cells.append(hist / (float(np.linalg.norm(hist)) + 1e-6))
+
+        hog_vec = cls._center_and_normalize(np.concatenate(hog_cells))
+        return cls._center_and_normalize(np.concatenate([appearance_vec * 1.4, hog_vec * 0.6]))
 
     @classmethod
     def extract_embedding(cls, left_eye: np.ndarray, right_eye: np.ndarray) -> np.ndarray:
         """
-        Extracts comprehensive biometric feature embedding from both normalized eyes.
+        Extracts comprehensive discriminative biometric feature embedding from both normalized eyes.
         Returns: 1D L2-normalized float32 numpy array.
         """
-        # Left eye descriptors
         left_lbp = cls._extract_lbp_grid_hist(left_eye, grid_r=4, grid_c=4, bins=16)
         left_rings = cls._extract_iris_ring_stats(left_eye, rings=8)
-        left_blocks = cls._extract_spatial_blocks(left_eye, grid=(4, 4))
+        left_geom = cls._extract_spatial_geometry(left_eye)
 
-        # Right eye descriptors
         right_lbp = cls._extract_lbp_grid_hist(right_eye, grid_r=4, grid_c=4, bins=16)
         right_rings = cls._extract_iris_ring_stats(right_eye, rings=8)
-        right_blocks = cls._extract_spatial_blocks(right_eye, grid=(4, 4))
+        right_geom = cls._extract_spatial_geometry(right_eye)
 
         combined = np.concatenate([
+            left_geom * 1.5,
             left_lbp * 0.4,
-            left_rings * 1.5,
-            left_blocks * 1.0,
+            left_rings * 0.5,
+            right_geom * 1.5,
             right_lbp * 0.4,
-            right_rings * 1.5,
-            right_blocks * 1.0
+            right_rings * 0.5,
         ]).astype(np.float32)
 
-        # Mean centering to enhance intra-class vs inter-class discrimination
-        combined = combined - np.mean(combined)
-
-        # L2 unit normalization
-        norm = np.linalg.norm(combined)
-        if norm > 1e-6:
-            combined = combined / norm
-
-        return combined
+        return cls._center_and_normalize(combined)
 
     @classmethod
     def _get_encryption_key(cls) -> bytes:

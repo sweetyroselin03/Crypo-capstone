@@ -133,8 +133,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     return;
                 }
                 showAlert(data.message, 'info');
-                reauthVerifyBox.style.display = 'block';
-                await startCamera(verifyExistingVideo);
+                if (data.legacy_upgrade) {
+                    unlockedManageActions.style.display = 'flex';
+                } else {
+                    reauthVerifyBox.style.display = 'block';
+                    await startCamera(verifyExistingVideo);
+                }
             } catch (err) {
                 showAlert(err.message);
             }
