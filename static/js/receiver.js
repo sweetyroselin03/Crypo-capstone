@@ -147,11 +147,25 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function captureVideoFrameBase64(videoElement, canvasElement) {
         if (!videoElement.videoWidth) return null;
-        canvasElement.width = videoElement.videoWidth;
-        canvasElement.height = videoElement.videoHeight;
+        const maxW = 480;
+        const scale = videoElement.videoWidth > maxW ? (maxW / videoElement.videoWidth) : 1;
+        canvasElement.width = Math.max(1, Math.round(videoElement.videoWidth * scale));
+        canvasElement.height = Math.max(1, Math.round(videoElement.videoHeight * scale));
         const ctx = canvasElement.getContext('2d');
         ctx.drawImage(videoElement, 0, 0, canvasElement.width, canvasElement.height);
-        return canvasElement.toDataURL('image/jpeg', 0.85);
+        return canvasElement.toDataURL('image/jpeg', 0.72);
+    }
+
+    async function captureVideoBurst(videoElement, canvasElement, count = 4, gapMs = 95) {
+        const frames = [];
+        for (let i = 0; i < count; i++) {
+            const f = captureVideoFrameBase64(videoElement, canvasElement);
+            if (f) frames.push(f);
+            if (i < count - 1) {
+                await new Promise(r => setTimeout(r, gapMs));
+            }
+        }
+        return frames;
     }
 
     // ==========================================
@@ -481,18 +495,18 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!pollingVerify) return;
         await sendVerifyFrame();
         if (pollingVerify) {
-            verifyTimer = setTimeout(verifyLoop, 120);
+            verifyTimer = setTimeout(verifyLoop, 30);
         }
     }
 
     async function sendVerifyFrame() {
-        const frameB64 = captureVideoFrameBase64(verifyVideo, verifyCanvas);
-        if (!frameB64) return;
+        const frames = await captureVideoBurst(verifyVideo, verifyCanvas, 4, 95);
+        if (!pollingVerify || frames.length === 0) return;
         try {
             const res = await fetch('/api/receiver/eye-verify-frame', {
                 method: 'POST',
                 headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
-                body: JSON.stringify({ frame: frameB64 })
+                body: JSON.stringify({ frames })
             });
             const data = await window.parseJsonResponse(res);
 

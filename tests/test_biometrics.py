@@ -203,6 +203,132 @@ class TestBiometricsModule(unittest.TestCase):
         self.assertFalse(other_res["match"])
         self.assertLess(other_res["similarity"], 0.75)
 
+    def test_upper_face_sharpness_and_cached_clahe(self):
+        """
+        Ensures upper-center face sharpness passes >= 35.0 even against smooth walls/shirts,
+        truly blurry faces are still rejected, and CLAHE instance is cached on EyeDetector.
+        """
+        import cv2
+        np.random.seed(11)
+        scene = np.full((360, 480, 3), 160, dtype=np.uint8)
+        # Put sharp textured face detail in upper-center region (y=60..190, x=170..310)
+        scene[60:190, 170:310] = np.random.randint(60, 210, (130, 140, 3), dtype=np.uint8)
+        passed, lap_var, _ = EyeDetector.check_quality(scene, min_laplacian_var=35.0)
+        self.assertTrue(passed)
+        self.assertGreaterEqual(lap_var, 35.0)
+
+        blurred_scene = cv2.GaussianBlur(scene, (21, 21), 8.0)
+        with self.assertRaises(QualityError):
+            EyeDetector.check_quality(blurred_scene, min_laplacian_var=35.0)
+
+        eye_norm = EyeDetector.normalize_eye(scene[70:130, 180:240])
+        self.assertEqual(eye_norm.shape, (64, 64))
+        self.assertIsNotNone(getattr(EyeDetector, "_clahe", None))
+
+    def test_burst_eye_verify_settling_and_retry_reset(self):
+        """
+        Verifies multi-frame burst eye verification holds on barely-open post-blink frames
+        without burning attempts, resets liveness on imposter rejection, and verifies crisp genuine eyes.
+        """
+        import base64
+        import re
+        import cv2
+        from app import app
+        from routes.receiver import eye_detector, liveness_trackers
+        from state_machine import ReceiverStateMachine, ReceiverState
+
+        app.config["TESTING"] = True
+        app.config["CSRF_ENABLED"] = True
+
+        np.random.seed(23)
+        owner_l = np.random.randint(60, 195, (64, 64), dtype=np.uint8)
+        owner_r = np.random.randint(60, 195, (64, 64), dtype=np.uint8)
+        emb = BiometricFeatureExtractor.extract_embedding(owner_l, owner_r)
+        BiometricMatcher.save_enrolled_template(self.user_id, emb, sample_count=15)
+
+        imp_l = np.random.randint(60, 195, (64, 64), dtype=np.uint8)
+        imp_r = np.random.randint(60, 195, (64, 64), dtype=np.uint8)
+
+        dummy_frame = np.full((120, 120, 3), 128, dtype=np.uint8)
+        _, buf = cv2.imencode(".jpg", dummy_frame)
+        b64 = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("utf-8")
+
+        client = app.test_client()
+        login_page = client.get("/login")
+        csrf_m = re.search(rb'<meta\s+name="csrf-token"\s+content="([^"]+)"', login_page.data)
+        csrf = csrf_m.group(1).decode("utf-8")
+        client.post(
+            "/login",
+            data={"csrf_token": csrf, "identifier": "bio_receiver", "password": "BioPass#123"},
+            follow_redirects=False,
+        )
+        csrf_m2 = re.search(rb'<meta\s+name="csrf-token"\s+content="([^"]+)"', client.get("/receiver/inbox").data)
+        csrf = csrf_m2.group(1).decode("utf-8")
+
+        with client.session_transaction() as sess:
+            sess[ReceiverStateMachine.SESSION_TRANSFER_KEY] = self.transfer_id
+            sess[ReceiverStateMachine.SESSION_STATE_KEY] = ReceiverState.KEY_SHOWN.value
+
+        orig_detect = eye_detector.detect_and_crop_eyes
+        liveness_trackers.pop(f"{self.user_id}:{self.transfer_id}", None)
+        try:
+            # 1. Burst ends on half-open post-blink frame (ear=0.225 < 0.235) -> SETTLING, no penalty
+            seq_settling = iter([
+                {"success": True, "left_eye": imp_l, "right_eye": imp_r, "ear": 0.28},
+                {"success": True, "left_eye": imp_l, "right_eye": imp_r, "ear": 0.13},
+                {"success": True, "left_eye": imp_l, "right_eye": imp_r, "ear": 0.225},
+            ])
+            eye_detector.detect_and_crop_eyes = lambda _img: next(seq_settling)
+            r_settle = client.post(
+                "/api/receiver/eye-verify-frame",
+                headers={"X-CSRFToken": csrf},
+                json={"frames": [b64, b64, b64]},
+            )
+            self.assertEqual(r_settle.status_code, 200)
+            self.assertTrue(r_settle.get_json()["liveness_pending"])
+            self.assertEqual(r_settle.get_json()["state"], "SETTLING")
+
+            # 2. Imposter crisp frame -> 401 and resets tracker to fresh BLINK challenge
+            eye_detector.detect_and_crop_eyes = lambda _img: {
+                "success": True, "left_eye": imp_l, "right_eye": imp_r, "ear": 0.28
+            }
+            r_imp = client.post(
+                "/api/receiver/eye-verify-frame",
+                headers={"X-CSRFToken": csrf},
+                json={"frames": [b64, b64]},
+            )
+            self.assertEqual(r_imp.status_code, 401)
+            self.assertEqual(r_imp.get_json()["attempts_left"], 2)
+
+            # 3. Retry with genuine owner without new blink must still ask for blink (tracker was reset!)
+            eye_detector.detect_and_crop_eyes = lambda _img: {
+                "success": True, "left_eye": owner_l, "right_eye": owner_r, "ear": 0.28
+            }
+            r_need_blink = client.post(
+                "/api/receiver/eye-verify-frame",
+                headers={"X-CSRFToken": csrf},
+                json={"frame": b64},
+            )
+            self.assertEqual(r_need_blink.status_code, 200)
+            self.assertTrue(r_need_blink.get_json()["liveness_pending"])
+
+            # 4. Complete genuine burst (open -> blink -> crisp open) -> 200 match
+            seq_owner = iter([
+                {"success": True, "left_eye": owner_l, "right_eye": owner_r, "ear": 0.13},
+                {"success": True, "left_eye": owner_l, "right_eye": owner_r, "ear": 0.28},
+                {"success": True, "left_eye": owner_l, "right_eye": owner_r, "ear": 0.29},
+            ])
+            eye_detector.detect_and_crop_eyes = lambda _img: next(seq_owner)
+            r_ok = client.post(
+                "/api/receiver/eye-verify-frame",
+                headers={"X-CSRFToken": csrf},
+                json={"frames": [b64, b64, b64]},
+            )
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertTrue(r_ok.get_json()["match"])
+        finally:
+            eye_detector.detect_and_crop_eyes = orig_detect
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,8 +41,18 @@ enroll_liveness_trackers: dict[int, LivenessTracker] = {}
 profile_verify_trackers: dict[int, LivenessTracker] = {}
 
 MAX_QR_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
-ENROLL_TARGET_FRAMES = 20
+ENROLL_TARGET_FRAMES = 15
 ENROLL_MIN_FRAMES = 15
+
+
+def _extract_frames_from_request(data: dict, max_batch: int = 5) -> list[str]:
+    frames = data.get("frames")
+    if isinstance(frames, list) and len(frames) > 0:
+        return [f for f in frames[:max_batch] if isinstance(f, str) and f]
+    frame = data.get("frame")
+    if isinstance(frame, str) and frame:
+        return [frame]
+    return []
 
 
 def get_liveness_tracker(key: str) -> LivenessTracker:
@@ -264,40 +274,79 @@ def enroll_verify_existing_frame():
         return jsonify({"success": False, "error": "Enter your login password first."}), 403
 
     data = request.get_json(silent=True) or {}
-    frame_b64 = data.get("frame")
-    if not frame_b64:
+    raw_frames = _extract_frames_from_request(data, max_batch=4)
+    if not raw_frames:
         return jsonify({"success": False, "error": "No camera frame provided"}), 400
 
-    try:
-        img_bgr = decode_base64_image(frame_b64)
-        if img_bgr is None:
-            raise ValueError("Empty decoded image")
-    except Exception:
-        return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
-
-    try:
-        detection = eye_detector.detect_and_crop_eyes(img_bgr)
-    except QualityError as qe:
-        return jsonify({"success": False, "quality_error": True, "message": str(qe)}), 422
-    except Exception:
-        current_app.logger.exception("Biometric change verification detection failed")
-        return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
-    finally:
-        img_bgr = None
-        del img_bgr
-
     tracker = get_profile_verify_tracker(g.current_user.id)
-    liveness = tracker.update(detection["ear"], detection["left_eye"])
-    if not liveness["liveness_passed"]:
+    passed_open = []
+    last_quality_error = None
+    last_ear = 0.0
+    last_liveness = None
+    valid_count = 0
+
+    for frame_b64 in raw_frames:
+        try:
+            img_bgr = decode_base64_image(frame_b64)
+            if img_bgr is None:
+                raise ValueError("Empty decoded image")
+        except Exception:
+            if len(raw_frames) == 1:
+                return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
+            continue
+
+        try:
+            detection = eye_detector.detect_and_crop_eyes(img_bgr)
+        except QualityError as qe:
+            last_quality_error = str(qe)
+            continue
+        except Exception:
+            current_app.logger.exception("Biometric change verification detection failed")
+            return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
+        finally:
+            img_bgr = None
+            del img_bgr
+
+        valid_count += 1
+        last_ear = float(detection["ear"])
+        if len(raw_frames) > 1 and tracker.state == "BLINKING" and last_ear >= tracker.EAR_OPEN_THRESHOLD:
+            time.sleep(0.055)
+        last_liveness = tracker.update(last_ear, detection["left_eye"])
+        if last_liveness["liveness_passed"] and last_ear >= 0.235:
+            passed_open.append(detection)
+
+    if valid_count == 0:
+        return jsonify({
+            "success": False,
+            "quality_error": True,
+            "message": last_quality_error or "Low quality frame. Hold steady in even lighting.",
+        }), 422
+
+    if not last_liveness or not last_liveness["liveness_passed"]:
         return jsonify({
             "success": False,
             "liveness_pending": True,
-            "ear": round(detection["ear"], 3),
-            "prompt": liveness["prompt"],
-            "message": liveness["prompt"],
+            "ear": round(last_ear, 3),
+            "prompt": last_liveness["prompt"] if last_liveness else "Blink naturally once to verify.",
+            "message": last_liveness["prompt"] if last_liveness else "Blink naturally once to verify.",
         })
 
-    emb = BiometricFeatureExtractor.extract_embedding(detection["left_eye"], detection["right_eye"])
+    if not passed_open:
+        return jsonify({
+            "success": False,
+            "liveness_pending": True,
+            "ear": round(last_ear, 3),
+            "prompt": "Blink confirmed! Keep eyes steady and wide open...",
+            "message": "Blink confirmed! Keep eyes steady and wide open...",
+        })
+
+    embs = [
+        BiometricFeatureExtractor.extract_embedding(det["left_eye"], det["right_eye"])
+        for det in passed_open[-2:]
+    ]
+    emb = np.mean(embs, axis=0)
+    emb = (emb / (np.linalg.norm(emb) + 1e-10)).astype(np.float32)
+
     match_res = BiometricMatcher.verify_live_scan(user_id=g.current_user.id, query_embedding=emb, transfer_id=None)
     if match_res["match"]:
         session["bio_change_eye_ok"] = True
@@ -310,6 +359,7 @@ def enroll_verify_existing_frame():
             "message": "Existing eye scan verified. You may now re-enroll or delete your template.",
         })
 
+    tracker.reset(challenge_type="BLINK")
     return jsonify({
         "success": False,
         "match": False,
@@ -355,44 +405,65 @@ def enroll_frame():
         }), 403
 
     data = request.get_json(silent=True) or {}
-    frame_b64 = data.get("frame")
-    if not frame_b64:
+    raw_frames = _extract_frames_from_request(data, max_batch=5)
+    if not raw_frames:
         return jsonify({"success": False, "error": "No camera frame provided"}), 400
 
-    try:
-        img_bgr = decode_base64_image(frame_b64)
-        if img_bgr is None:
-            raise ValueError("Empty decoded image")
-    except Exception:
-        return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
-
-    try:
-        detection = eye_detector.detect_and_crop_eyes(img_bgr)
-    except QualityError as qe:
-        return jsonify({"success": False, "quality_error": True, "message": str(qe)}), 422
-    except Exception:
-        current_app.logger.exception("Enrollment frame detection error")
-        return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
-    finally:
-        img_bgr = None
-        del img_bgr
-
     tracker = get_enroll_liveness_tracker(uid)
-    liveness_status = tracker.update(detection["ear"], detection["left_eye"])
-    emb = BiometricFeatureExtractor.extract_embedding(detection["left_eye"], detection["right_eye"])
-
     buf = enrollment_buffers.setdefault(uid, [])
-    if len(buf) < ENROLL_TARGET_FRAMES:
-        buf.append(emb)
+    last_quality_error = None
+    last_ear = 0.0
+    last_liveness = None
+    valid_count = 0
+
+    for frame_b64 in raw_frames:
+        try:
+            img_bgr = decode_base64_image(frame_b64)
+            if img_bgr is None:
+                raise ValueError("Empty decoded image")
+        except Exception:
+            if len(raw_frames) == 1:
+                return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
+            continue
+
+        try:
+            detection = eye_detector.detect_and_crop_eyes(img_bgr)
+        except QualityError as qe:
+            last_quality_error = str(qe)
+            continue
+        except Exception:
+            current_app.logger.exception("Enrollment frame detection error")
+            return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
+        finally:
+            img_bgr = None
+            del img_bgr
+
+        valid_count += 1
+        last_ear = float(detection["ear"])
+        if len(raw_frames) > 1 and tracker.state == "BLINKING" and last_ear >= tracker.EAR_OPEN_THRESHOLD:
+            time.sleep(0.055)
+        last_liveness = tracker.update(last_ear, detection["left_eye"])
+
+        # Only add clear open-eye frames to the enrollment centroid (avoid blurring/lid closure contamination)
+        if len(buf) < ENROLL_TARGET_FRAMES and last_ear >= 0.21:
+            emb = BiometricFeatureExtractor.extract_embedding(detection["left_eye"], detection["right_eye"])
+            buf.append(emb)
+
+    if valid_count == 0:
+        return jsonify({
+            "success": False,
+            "quality_error": True,
+            "message": last_quality_error or "Low quality frame. Hold steady in good lighting.",
+        }), 422
 
     return jsonify({
         "success": True,
         "captured": len(buf),
         "target": ENROLL_TARGET_FRAMES,
-        "ear": round(detection["ear"], 3),
-        "liveness_passed": bool(liveness_status["liveness_passed"]),
-        "liveness_prompt": liveness_status["prompt"],
-        "message": f"Frame {len(buf)}/{ENROLL_TARGET_FRAMES} captured! {liveness_status['prompt']}",
+        "ear": round(last_ear, 3),
+        "liveness_passed": bool(last_liveness["liveness_passed"]) if last_liveness else tracker.is_passed,
+        "liveness_prompt": last_liveness["prompt"] if last_liveness else "Blink naturally once.",
+        "message": f"Frame {len(buf)}/{ENROLL_TARGET_FRAMES} captured! {last_liveness['prompt'] if last_liveness else ''}",
     })
 
 
@@ -719,41 +790,81 @@ def eye_verify_frame():
 
     transfer_id = ReceiverStateMachine.get_current_transfer_id()
     data = request.get_json(silent=True) or {}
-    frame_b64 = data.get("frame")
-    if not frame_b64:
+    raw_frames = _extract_frames_from_request(data, max_batch=4)
+    if not raw_frames:
         return jsonify({"success": False, "error": "No camera frame provided"}), 400
 
-    try:
-        img_bgr = decode_base64_image(frame_b64)
-        if img_bgr is None:
-            raise ValueError("Empty decoded image")
-    except Exception:
-        return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
-
-    try:
-        detection = eye_detector.detect_and_crop_eyes(img_bgr)
-    except QualityError as qe:
-        return jsonify({"success": False, "quality_error": True, "message": str(qe)}), 422
-    except Exception:
-        current_app.logger.exception("Biometric verification frame detection error")
-        return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
-    finally:
-        img_bgr = None
-        del img_bgr
-
     tracker = get_liveness_tracker(f"{uid}:{transfer_id}")
-    liveness_status = tracker.update(detection["ear"], detection["left_eye"])
-    if not liveness_status["liveness_passed"]:
+    passed_open = []
+    last_quality_error = None
+    last_ear = 0.0
+    last_liveness = None
+    valid_count = 0
+
+    for frame_b64 in raw_frames:
+        try:
+            img_bgr = decode_base64_image(frame_b64)
+            if img_bgr is None:
+                raise ValueError("Empty decoded image")
+        except Exception:
+            if len(raw_frames) == 1:
+                return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
+            continue
+
+        try:
+            detection = eye_detector.detect_and_crop_eyes(img_bgr)
+        except QualityError as qe:
+            last_quality_error = str(qe)
+            continue
+        except Exception:
+            current_app.logger.exception("Biometric verification frame detection error")
+            return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
+        finally:
+            img_bgr = None
+            del img_bgr
+
+        valid_count += 1
+        last_ear = float(detection["ear"])
+        if len(raw_frames) > 1 and tracker.state == "BLINKING" and last_ear >= tracker.EAR_OPEN_THRESHOLD:
+            time.sleep(0.055)
+        last_liveness = tracker.update(last_ear, detection["left_eye"])
+        if last_liveness["liveness_passed"] and last_ear >= 0.235:
+            passed_open.append(detection)
+
+    if valid_count == 0:
+        return jsonify({
+            "success": False,
+            "quality_error": True,
+            "message": last_quality_error or "Low quality frame. Hold steady in good lighting.",
+        }), 422
+
+    if not last_liveness or not last_liveness["liveness_passed"]:
         return jsonify({
             "success": False,
             "liveness_pending": True,
-            "ear": round(detection["ear"], 3),
-            "state": liveness_status["state"],
-            "prompt": liveness_status["prompt"],
-            "message": liveness_status["prompt"],
+            "ear": round(last_ear, 3),
+            "state": last_liveness["state"] if last_liveness else tracker.state,
+            "prompt": last_liveness["prompt"] if last_liveness else "Blink naturally once to verify.",
+            "message": last_liveness["prompt"] if last_liveness else "Blink naturally once to verify.",
         })
 
-    query_emb = BiometricFeatureExtractor.extract_embedding(detection["left_eye"], detection["right_eye"])
+    if not passed_open:
+        return jsonify({
+            "success": False,
+            "liveness_pending": True,
+            "ear": round(last_ear, 3),
+            "state": "SETTLING",
+            "prompt": "Blink confirmed! Keep eyes steady and wide open...",
+            "message": "Blink confirmed! Keep eyes steady and wide open...",
+        })
+
+    embs = [
+        BiometricFeatureExtractor.extract_embedding(det["left_eye"], det["right_eye"])
+        for det in passed_open[-2:]
+    ]
+    query_emb = np.mean(embs, axis=0)
+    query_emb = (query_emb / (np.linalg.norm(query_emb) + 1e-10)).astype(np.float32)
+
     match_result = BiometricMatcher.verify_live_scan(
         user_id=uid,
         query_embedding=query_emb,
@@ -774,6 +885,9 @@ def eye_verify_frame():
             "message": match_result["message"],
             "next_step": ReceiverState.DATA_VIEW.value,
         })
+
+    if not match_result.get("locked"):
+        tracker.reset(challenge_type="BLINK")
 
     return jsonify({
         "success": False,

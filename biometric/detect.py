@@ -66,13 +66,15 @@ class EyeDetector:
         if brightness > max_brightness:
             raise QualityError(f"Frame overexposed ({brightness:.1f} > {max_brightness}). Reduce glare.")
 
-        # Laplacian variance blur check (evaluate full frame and center subject ROI so smooth walls do not fail sharp faces)
+        # Laplacian variance blur check (evaluate full frame, center ROI, and upper-center face ROI so plain walls/shirts do not fail crisp faces)
         full_lap = float(cv2.Laplacian(gray, cv2.CV_64F).var())
         h, w = gray.shape[:2]
         if h >= 40 and w >= 40:
             center_roi = gray[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4]
             center_lap = float(cv2.Laplacian(center_roi, cv2.CV_64F).var())
-            lap_var = max(full_lap, center_lap)
+            upper_roi = gray[h // 8 : (5 * h) // 8, w // 3 : (2 * w) // 3]
+            upper_lap = float(cv2.Laplacian(upper_roi, cv2.CV_64F).var())
+            lap_var = max(full_lap, center_lap, upper_lap)
         else:
             lap_var = full_lap
         if lap_var < min_laplacian_var:
@@ -94,8 +96,11 @@ class EyeDetector:
             gray = eye_crop_bgr
 
         resized = cv2.resize(gray, target_size, interpolation=cv2.INTER_AREA)
-        # Apply Contrast Limited Adaptive Histogram Equalization (CLAHE)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+        # Apply Contrast Limited Adaptive Histogram Equalization (cached CLAHE instance for speed)
+        clahe = getattr(EyeDetector, "_clahe", None)
+        if clahe is None:
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+            EyeDetector._clahe = clahe
         equalized = clahe.apply(resized)
         return equalized
 
@@ -116,6 +121,7 @@ class EyeDetector:
         self._init_mediapipe()
 
         # 1. Try MediaPipe Task detector
+        mp_no_face = False
         if self._mediapipe_detector:
             try:
                 import mediapipe as mp
@@ -162,27 +168,59 @@ class EyeDetector:
                         if blink_score >= 0.45:
                             avg_ear = min(avg_ear, 0.14)
 
-                    # Crop left eye bounding box with padding
-                    pts_left = np.array([to_coords(i) for i in [33, 133, 160, 158, 153, 144, 468]], dtype=np.int32)
-                    lx, ly, lw, lh = cv2.boundingRect(pts_left)
-                    pad_x, pad_y = int(lw * 0.4), int(lh * 0.6)
-                    lx1, ly1 = max(0, lx - pad_x), max(0, ly - pad_y)
-                    lx2, ly2 = min(w, lx + lw + pad_x), min(h, ly + lh + pad_y)
-                    crop_left = image_bgr[ly1:ly2, lx1:lx2]
+                    # Roll-deskewed, eyelid-height-invariant square eye crops anchored on rigid eye corners
+                    lc = np.array([
+                        (landmarks[33].x + landmarks[133].x) * 0.5 * w,
+                        (landmarks[33].y + landmarks[133].y) * 0.5 * h,
+                    ], dtype=np.float32)
+                    rc = np.array([
+                        (landmarks[362].x + landmarks[263].x) * 0.5 * w,
+                        (landmarks[362].y + landmarks[263].y) * 0.5 * h,
+                    ], dtype=np.float32)
+                    eye_w_l = float(np.hypot((landmarks[133].x - landmarks[33].x) * w, (landmarks[133].y - landmarks[33].y) * h))
+                    eye_w_r = float(np.hypot((landmarks[263].x - landmarks[362].x) * w, (landmarks[263].y - landmarks[362].y) * h))
 
-                    # Crop right eye bounding box with padding
-                    pts_right = np.array([to_coords(i) for i in [362, 263, 385, 387, 373, 380, 473]], dtype=np.int32)
-                    rx, ry, rw, rh = cv2.boundingRect(pts_right)
-                    pad_x, pad_y = int(rw * 0.4), int(rh * 0.6)
-                    rx1, ry1 = max(0, rx - pad_x), max(0, ry - pad_y)
-                    rx2, ry2 = min(w, rx + rw + pad_x), min(h, ry + rh + pad_y)
-                    crop_right = image_bgr[ry1:ry2, rx1:rx2]
+                    gray_full = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+                    angle_deg = float(np.degrees(np.arctan2(rc[1] - lc[1], rc[0] - lc[0])))
+                    if 1.0 < abs(angle_deg) < 40.0:
+                        mid = (float((lc[0] + rc[0]) * 0.5), float((lc[1] + rc[1]) * 0.5))
+                        M = cv2.getRotationMatrix2D(mid, angle_deg, 1.0)
+                        gray_aligned = cv2.warpAffine(
+                            gray_full, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+                        )
+                        lc = np.array([
+                            M[0, 0] * lc[0] + M[0, 1] * lc[1] + M[0, 2],
+                            M[1, 0] * lc[0] + M[1, 1] * lc[1] + M[1, 2],
+                        ], dtype=np.float32)
+                        rc = np.array([
+                            M[0, 0] * rc[0] + M[0, 1] * rc[1] + M[0, 2],
+                            M[1, 0] * rc[0] + M[1, 1] * rc[1] + M[1, 2],
+                        ], dtype=np.float32)
+                    else:
+                        gray_aligned = gray_full
+
+                    def _square_crop(center_xy, eye_width_px):
+                        rad = max(14, int(round(eye_width_px * 0.72)))
+                        cx_i, cy_i = int(round(float(center_xy[0]))), int(round(float(center_xy[1])))
+                        x1, y1 = cx_i - rad, cy_i - rad
+                        x2, y2 = cx_i + rad, cy_i + rad
+                        pad_l = max(0, -x1)
+                        pad_t = max(0, -y1)
+                        pad_r = max(0, x2 - w)
+                        pad_b = max(0, y2 - h)
+                        roi = gray_aligned[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
+                        if pad_l or pad_t or pad_r or pad_b:
+                            roi = cv2.copyMakeBorder(roi, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REPLICATE)
+                        return roi
+
+                    crop_left = _square_crop(lc, eye_w_l)
+                    crop_right = _square_crop(rc, eye_w_r)
 
                     norm_left = self.normalize_eye(crop_left)
                     norm_right = self.normalize_eye(crop_right)
 
-                    iris_center_l = to_coords(468).tolist() if len(landmarks) > 468 else [lx + lw // 2, ly + lh // 2]
-                    iris_center_r = to_coords(473).tolist() if len(landmarks) > 473 else [rx + rw // 2, ry + rh // 2]
+                    iris_center_l = to_coords(468).tolist() if len(landmarks) > 468 else [int(lc[0]), int(lc[1])]
+                    iris_center_r = to_coords(473).tolist() if len(landmarks) > 473 else [int(rc[0]), int(rc[1])]
 
                     return {
                         "success": True,
@@ -195,9 +233,13 @@ class EyeDetector:
                         "right_iris": iris_center_r,
                         "method": "mediapipe_mesh"
                     }
-            except Exception as e:
+                mp_no_face = True
+            except Exception:
                 # If mediapipe encounters an issue, proceed to OpenCV fallback
                 pass
+
+        if mp_no_face:
+            raise QualityError("Face not clearly aligned. Look directly at the camera.")
 
         # 2. OpenCV Haar Cascade Fallback
         gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)

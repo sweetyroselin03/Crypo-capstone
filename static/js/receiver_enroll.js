@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', () => {
-    const cfg = window.ENROLL_CONFIG || { alreadyEnrolled: false, targetFrames: 20 };
+    const cfg = window.ENROLL_CONFIG || { alreadyEnrolled: false, targetFrames: 15 };
     const RING_CIRCUMFERENCE = 163.36;
 
     let activeStream = null;
@@ -83,11 +83,25 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function captureFrame(videoEl, canvasEl) {
         if (!videoEl || !videoEl.videoWidth) return null;
-        canvasEl.width = videoEl.videoWidth;
-        canvasEl.height = videoEl.videoHeight;
+        const maxW = 480;
+        const scale = videoEl.videoWidth > maxW ? (maxW / videoEl.videoWidth) : 1;
+        canvasEl.width = Math.max(1, Math.round(videoEl.videoWidth * scale));
+        canvasEl.height = Math.max(1, Math.round(videoEl.videoHeight * scale));
         const ctx = canvasEl.getContext('2d');
         ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
-        return canvasEl.toDataURL('image/jpeg', 0.85);
+        return canvasEl.toDataURL('image/jpeg', 0.72);
+    }
+
+    async function captureBurst(videoEl, canvasEl, count = 3, gapMs = 95) {
+        const frames = [];
+        for (let i = 0; i < count; i++) {
+            const f = captureFrame(videoEl, canvasEl);
+            if (f) frames.push(f);
+            if (i < count - 1) {
+                await new Promise(r => setTimeout(r, gapMs));
+            }
+        }
+        return frames;
     }
 
     function updateProgress(captured, target) {
@@ -113,7 +127,7 @@ document.addEventListener('DOMContentLoaded', () => {
             enrollLivenessInline.textContent = txt;
         }
         if (promptText && enrollFeedback && !passed && lastCapturedCount >= cfg.targetFrames) {
-            enrollFeedback.textContent = `20/20 frames captured — ${promptText}`;
+            enrollFeedback.textContent = `${lastCapturedCount}/${cfg.targetFrames} frames captured — ${promptText}`;
         }
     }
 
@@ -147,13 +161,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function verifyExistingLoop() {
         if (!pollingVerify) return;
-        const frame = captureFrame(verifyExistingVideo, verifyExistingCanvas);
-        if (frame) {
+        const frames = await captureBurst(verifyExistingVideo, verifyExistingCanvas, 4, 95);
+        if (!pollingVerify) return;
+        if (frames.length > 0) {
             try {
                 const res = await fetch('/api/receiver/enroll/verify-existing-frame', {
                     method: 'POST',
                     headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
-                    body: JSON.stringify({ frame })
+                    body: JSON.stringify({ frames })
                 });
                 const data = await window.parseJsonResponse(res);
                 if (data.liveness_pending) {
@@ -183,7 +198,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
         if (pollingVerify) {
-            verifyTimer = setTimeout(verifyExistingLoop, 150);
+            verifyTimer = setTimeout(verifyExistingLoop, 30);
         }
     }
 
@@ -230,19 +245,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function enrollLoop() {
         if (!pollingEnroll || isFinalizing) return;
-        const frame = captureFrame(enrollVideo, enrollCanvas);
-        if (frame) {
+        const frames = await captureBurst(enrollVideo, enrollCanvas, 3, 95);
+        if (!pollingEnroll || isFinalizing) return;
+        if (frames.length > 0) {
             try {
                 const res = await fetch('/api/receiver/enroll/frame', {
                     method: 'POST',
                     headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
-                    body: JSON.stringify({ frame })
+                    body: JSON.stringify({ frames })
                 });
                 const data = await window.parseJsonResponse(res);
                 if (data.quality_error) {
                     const msg = data.message || 'Low quality frame';
                     enrollFeedback.textContent = lastCapturedCount >= cfg.targetFrames
-                        ? `${msg} (20/20 frames captured — hold steady in good lighting and blink naturally once to save.)`
+                        ? `${msg} (${lastCapturedCount}/${cfg.targetFrames} frames captured — hold steady in good lighting and blink naturally once to save.)`
                         : msg;
                     if (sharpnessBadge) {
                         const blurry = msg.toLowerCase().includes('blur');
@@ -267,7 +283,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     updateBlinkBadges(data.liveness_passed, data.liveness_prompt);
 
                     if (data.captured >= data.target && !data.liveness_passed) {
-                        enrollFeedback.textContent = `20/20 frames captured — ${data.liveness_prompt || 'Blink naturally once to save your template!'}`;
+                        enrollFeedback.textContent = `${data.captured}/${data.target} frames captured — ${data.liveness_prompt || 'Blink naturally once to save your template!'}`;
                     } else {
                         enrollFeedback.textContent = data.message;
                     }
@@ -285,7 +301,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
         if (pollingEnroll && !isFinalizing) {
-            enrollTimer = setTimeout(enrollLoop, 120);
+            enrollTimer = setTimeout(enrollLoop, 30);
         }
     }
 
