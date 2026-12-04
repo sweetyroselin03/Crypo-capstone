@@ -192,6 +192,6 @@ class BiometricFeatureExtractor:
         """
         key = cls._get_encryption_key()
         aesgcm = AESGCM(key)
-        raw_bytes = aesgcm.decrypt(nonce, encrypted_blob, b"BIOMETRIC_TEMPLATE_AAD")
+        raw_bytes = aesgcm.decrypt(bytes(nonce), bytes(encrypted_blob), b"BIOMETRIC_TEMPLATE_AAD")
         embedding = np.frombuffer(raw_bytes, dtype=np.float32)
         return embedding

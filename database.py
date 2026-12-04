@@ -42,7 +42,11 @@ DB_DIR = get_data_dir()
 DB_PATH = os.path.join(DB_DIR, 'crypto_cp.db')
 DATABASE_URL = _resolve_database_url()
 
-engine_kwargs = {"connect_args": {"check_same_thread": False}} if DATABASE_URL.startswith("sqlite") else {}
+engine_kwargs = (
+    {"connect_args": {"check_same_thread": False}}
+    if DATABASE_URL.startswith("sqlite")
+    else {"pool_pre_ping": True}
+)
 engine = create_engine(DATABASE_URL, **engine_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()

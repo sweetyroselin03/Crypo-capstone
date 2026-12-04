@@ -438,6 +438,20 @@ class TestRoutesAndSecurityExtended(unittest.TestCase):
         with c1.session_transaction() as s1, c2.session_transaction() as s2:
             self.assertNotEqual(s1.get('bio_session_id'), s2.get('bio_session_id'))
 
+        # 4. PostgreSQL URL normalization & memoryview compatibility for BYTEA LargeBinary columns
+        from database import _resolve_database_url
+        from unittest.mock import patch
+        with patch.dict('os.environ', {'DATABASE_URL': 'postgres://user:pass@host:5432/db'}, clear=False):
+            self.assertEqual(_resolve_database_url(), 'postgresql://user:pass@host:5432/db')
+
+        emb = BiometricFeatureExtractor.extract_embedding(
+            np.full((64, 64), 100, dtype=np.uint8),
+            np.full((64, 64), 120, dtype=np.uint8),
+        )
+        enc_blob, nonce = BiometricFeatureExtractor.encrypt_template(emb)
+        dec_mv = BiometricFeatureExtractor.decrypt_template(memoryview(enc_blob), memoryview(nonce))
+        np.testing.assert_array_almost_equal(emb, dec_mv, decimal=5)
+
 
 if __name__ == '__main__':
     unittest.main()
