@@ -515,6 +515,72 @@ class TestRoutesAndSecurityExtended(unittest.TestCase):
         r5 = login_c.post("/login", data={"csrf_token": l_csrf, "identifier": "rate_limit_probe", "password": "bad5"})
         self.assertEqual(r5.status_code, 429)
 
+    def test_qr_robust_decode_and_single_scan_only(self):
+        import qrcode
+        from routes.receiver import _decode_qr_robust
+
+        sender_c = app.test_client()
+        _, sender_csrf = self._register_or_login(sender_c, "ext_qr_sender", "sender")
+        rec_c = app.test_client()
+        rec_id, rec_csrf = self._register_or_login(rec_c, "ext_qr_rec", "receiver")
+        self._enroll_synthetic_eye(rec_id, seed=88)
+
+        other_c = app.test_client()
+        other_id, other_csrf = self._register_or_login(other_c, "ext_qr_other", "receiver")
+        self._enroll_synthetic_eye(other_id, seed=89)
+
+        up = sender_c.post(
+            "/sender/upload",
+            headers={"X-CSRFToken": sender_csrf},
+            data={
+                "recipient_id": str(rec_id),
+                "cipher_type": "AES",
+                "password": "QrOncePass#1",
+                "file": (io.BytesIO(b"One time QR secret"), "one_time.txt"),
+            },
+            content_type="multipart/form-data",
+        ).get_json()
+        qr_payload = up["qr_payload"]
+        tid = up["transfer_id"]
+
+        # Verify tight-cropped, inverted, and RGBA-transparent QR PNGs decode cleanly
+        qr_raw = np.array(qrcode.make(qr_payload, border=0).convert("RGB"))[:, :, ::-1]
+        self.assertEqual(_decode_qr_robust(qr_raw), qr_payload)
+        self.assertEqual(_decode_qr_robust(255 - qr_raw), qr_payload)
+        rgba = np.dstack([qr_raw, np.where(qr_raw[:, :, 0] < 128, 255, 0).astype(np.uint8)])
+        self.assertEqual(_decode_qr_robust(rgba), qr_payload)
+
+        # Wrong recipient 403 does not consume the single scan
+        _, png_buf = cv2.imencode(".png", qr_raw)
+        r_wrong = other_c.post(
+            "/api/receiver/qr-scan",
+            headers={"X-CSRFToken": other_csrf},
+            data={"qr_image": (io.BytesIO(png_buf.tobytes()), "tight_qr.png")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_wrong.status_code, 403)
+
+        # 1st scan by real recipient succeeds (200)
+        r_first = rec_c.post(
+            "/api/receiver/qr-scan",
+            headers={"X-CSRFToken": rec_csrf},
+            data={"qr_image": (io.BytesIO(png_buf.tobytes()), "tight_qr.png")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_first.status_code, 200)
+        self.assertEqual(r_first.get_json()["transfer_id"], tid)
+
+        # 2nd scan of same QR rejected (409) telling user to contact the sender
+        r_second = rec_c.post(
+            "/api/receiver/qr-scan",
+            headers={"X-CSRFToken": rec_csrf},
+            json={"qr_payload": qr_payload},
+        )
+        self.assertEqual(r_second.status_code, 409)
+        js2 = r_second.get_json()
+        self.assertTrue(js2["qr_already_scanned"])
+        self.assertIn("contact the sender", js2["error"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

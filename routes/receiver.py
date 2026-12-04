@@ -133,13 +133,64 @@ def get_profile_verify_tracker(user_id: int) -> LivenessTracker:
     return profile_verify_trackers[user_id]
 
 
-def decode_base64_image(b64_string: str) -> np.ndarray:
+def decode_base64_image(b64_string: str, flags: int = cv2.IMREAD_COLOR) -> np.ndarray:
     if "," in b64_string:
         b64_string = b64_string.split(",")[1]
     img_bytes = base64.b64decode(b64_string)
     nparr = np.frombuffer(img_bytes, np.uint8)
-    img_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    img_bgr = cv2.imdecode(nparr, flags)
     return img_bgr
+
+
+def _decode_qr_robust(raw_img: np.ndarray) -> str:
+    """
+    Multi-pass QR decoder handling RGBA transparency, missing quiet-zone margins,
+    dark/inverted screenshots, and dense/scaled QR PNGs.
+    """
+    if raw_img is None or raw_img.size == 0:
+        return ""
+
+    if len(raw_img.shape) == 2:
+        bgr = cv2.cvtColor(raw_img, cv2.COLOR_GRAY2BGR)
+    elif raw_img.shape[2] == 4:
+        alpha = raw_img[:, :, 3:4].astype(np.float32) / 255.0
+        rgb = raw_img[:, :, :3].astype(np.float32)
+        white = np.full_like(rgb, 255.0)
+        bgr = np.clip(rgb * alpha + white * (1.0 - alpha), 0, 255).astype(np.uint8)
+    else:
+        bgr = raw_img[:, :, :3]
+
+    # Add generous white quiet zone so cropped QR screenshots decode cleanly
+    gray_raw = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    _, otsu_raw = cv2.threshold(gray_raw, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    padded = cv2.copyMakeBorder(bgr, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+    otsu = cv2.copyMakeBorder(otsu_raw, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255)
+    inv = cv2.copyMakeBorder(255 - otsu_raw, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255)
+
+    candidates = [padded, otsu, inv]
+    h, w = padded.shape[:2]
+    if w < 520:
+        candidates.append(cv2.resize(otsu, (w * 2, h * 2), interpolation=cv2.INTER_NEAREST))
+        candidates.append(cv2.resize(inv, (w * 2, h * 2), interpolation=cv2.INTER_NEAREST))
+    elif w > 1000:
+        candidates.append(cv2.resize(padded, (w // 2, h // 2), interpolation=cv2.INTER_AREA))
+
+    detectors = [cv2.QRCodeDetector()]
+    if hasattr(cv2, "QRCodeDetectorAruco"):
+        try:
+            detectors.insert(0, cv2.QRCodeDetectorAruco())
+        except Exception:
+            pass
+
+    for det in detectors:
+        for cand in candidates:
+            try:
+                text, _, _ = det.detectAndDecode(cand)
+                if text and text.strip():
+                    return text.strip()
+            except Exception:
+                continue
+    return ""
 
 
 def _ensure_receiver_enrolled_page():
@@ -159,9 +210,9 @@ def _ensure_receiver_enrolled_api():
     return None
 
 
-def _open_transfer_for_user(transfer_id: str, expected_qr_payload: str = None):
+def _open_transfer_for_user(transfer_id: str, expected_qr_payload: str = None, is_qr_scan: bool = False):
     """
-    Validates transfer ownership, active lockouts, and optional QR binding,
+    Validates transfer ownership, active lockouts, one-time QR scan rule, and optional QR binding,
     then sets session keys (never unwrapped yet) and transitions to TRANSFER_SELECTED.
     """
     uid = g.current_user.id
@@ -200,6 +251,34 @@ def _open_transfer_for_user(transfer_id: str, expected_qr_payload: str = None):
         if transfer.eye_locked_until and transfer.eye_locked_until > now:
             mins = int((transfer.eye_locked_until - now) / 60) + 1
             return jsonify({"success": False, "error": f"Biometric verification locked. Try again in {mins} minutes."}), 423
+
+        if is_qr_scan:
+            if (transfer.qr_scan_count or 0) >= 1 or transfer.status == "opened":
+                transfer.qr_scan_count = (transfer.qr_scan_count or 0) + 1
+                db.commit()
+                log_audit(
+                    step="QR_SCAN",
+                    status="FAILURE",
+                    details=f"Blocked repeat QR scan attempt #{transfer.qr_scan_count} for transfer {transfer_id}",
+                    transfer_id=transfer_id,
+                    user_id=uid,
+                    ip_address=get_client_ip(),
+                )
+                return jsonify({
+                    "success": False,
+                    "qr_already_scanned": True,
+                    "error": "This QR code has already been scanned once and cannot be reused. Please contact the sender for a new transfer QR.",
+                }), 409
+            transfer.qr_scan_count = 1
+            db.commit()
+            log_audit(
+                step="QR_SCAN",
+                status="SUCCESS",
+                details=f"Accepted first-time QR scan for transfer {transfer_id}",
+                transfer_id=transfer_id,
+                user_id=uid,
+                ip_address=get_client_ip(),
+            )
 
         session["qr_payload"] = transfer.qr_payload
         ReceiverStateMachine.transition_to(ReceiverState.TRANSFER_SELECTED, user_id=uid, transfer_id=transfer_id)
@@ -833,18 +912,16 @@ def qr_scan():
         if len(img_bytes) > MAX_QR_IMAGE_BYTES:
             return jsonify({"success": False, "error": "QR image exceeds 10 MB size limit."}), 400
         nparr = np.frombuffer(img_bytes, np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        if img is not None:
-            decoded_text, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
-            if decoded_text:
-                qr_payload_text = decoded_text
+        img = cv2.imdecode(nparr, cv2.IMREAD_UNCHANGED)
+        decoded_text = _decode_qr_robust(img)
+        if decoded_text:
+            qr_payload_text = decoded_text
 
     if not qr_payload_text and data.get("qr_image_b64"):
-        img = decode_base64_image(data.get("qr_image_b64"))
-        if img is not None:
-            decoded_text, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
-            if decoded_text:
-                qr_payload_text = decoded_text
+        img = decode_base64_image(data.get("qr_image_b64"), flags=cv2.IMREAD_UNCHANGED)
+        decoded_text = _decode_qr_robust(img)
+        if decoded_text:
+            qr_payload_text = decoded_text
 
     if not qr_payload_text:
         return jsonify({"success": False, "error": "No QR payload detected or provided."}), 400
@@ -873,7 +950,7 @@ def qr_scan():
         )
         return jsonify({"success": False, "error": "Forbidden: This QR token belongs to another receiver."}), 403
 
-    return _open_transfer_for_user(transfer_id, expected_qr_payload=qr_payload_text)
+    return _open_transfer_for_user(transfer_id, expected_qr_payload=qr_payload_text, is_qr_scan=True)
 
 
 # Step 2: Transfer password verification & key unwrap

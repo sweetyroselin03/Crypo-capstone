@@ -13,6 +13,7 @@ from sqlalchemy import (
     Text,
     LargeBinary,
     ForeignKey,
+    text,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -97,6 +98,7 @@ class Transfer(Base):
     password_salt = Column(String(256), nullable=False)
     qr_payload = Column(Text, nullable=False)
     qr_image_path = Column(String(512), nullable=False)
+    qr_scan_count = Column(Integer, default=0)
     status = Column(String(32), default="sent", nullable=False)  # 'sent', 'opened', 'locked'
 
     # Security Lockouts
@@ -152,6 +154,9 @@ def _ensure_compatible_schema():
         t_cols = {c["name"] for c in insp.get_columns("transfers")}
         if "sender_id" not in t_cols or "recipient_id" not in t_cols or "status" not in t_cols:
             needs_reset = True
+        elif "qr_scan_count" not in t_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE transfers ADD COLUMN qr_scan_count INTEGER DEFAULT 0"))
 
     if "biometric_templates" in existing_tables:
         b_cols = {c["name"] for c in insp.get_columns("biometric_templates")}

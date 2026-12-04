@@ -245,6 +245,11 @@ function initReceiverPortal() {
                     handleStep1Success(data);
                 } else if (status === 423) {
                     showLockoutScreen(data.error);
+                } else if (status === 409 || status === 403 || data.qr_already_scanned) {
+                    stopCamera();
+                    startQrCameraBtn.style.display = 'inline-flex';
+                    stopQrCameraBtn.style.display = 'none';
+                    showAlert(data.error || 'This QR code has already been scanned. Please contact the sender.');
                 } else if (activeStream) {
                     setTimeout(scanQrStream, 800);
                 }
@@ -257,31 +262,57 @@ function initReceiverPortal() {
         }
     }
 
+    function uploadQrFile(file) {
+        if (!file) return;
+        if (qrDropText) qrDropText.textContent = `Scanning ${file.name}...`;
+        const formData = new FormData();
+        formData.append('qr_image', file);
+
+        fetch('/api/receiver/qr-scan', {
+            method: 'POST',
+            headers: window.csrfHeaders(),
+            body: formData
+        })
+        .then(res => window.parseJsonResponse(res).then(data => ({ status: res.status, data })))
+        .then(({ status, data }) => {
+            if (data.success) {
+                handleStep1Success(data);
+            } else if (status === 423) {
+                showLockoutScreen(data.error);
+            } else {
+                showAlert(`QR Scan error: ${data.error}`);
+            }
+        })
+        .catch(err => showAlert(`QR Scan failed: ${err.message}`))
+        .finally(() => {
+            if (qrDropText) qrDropText.innerHTML = 'Drop QR PNG here, or <span class="highlight">browse</span>';
+            qrFileInput.value = '';
+        });
+    }
+
     qrFileInput.addEventListener('change', () => {
         if (qrFileInput.files.length > 0) {
-            const file = qrFileInput.files[0];
-            if (qrDropText) qrDropText.textContent = `Scanning ${file.name}...`;
-            const formData = new FormData();
-            formData.append('qr_image', file);
-
-            fetch('/api/receiver/qr-scan', {
-                method: 'POST',
-                headers: window.csrfHeaders(),
-                body: formData
-            })
-            .then(res => window.parseJsonResponse(res).then(data => ({ status: res.status, data })))
-            .then(({ status, data }) => {
-                if (data.success) {
-                    handleStep1Success(data);
-                } else if (status === 423) {
-                    showLockoutScreen(data.error);
-                } else {
-                    showAlert(`QR Scan error: ${data.error}`);
-                }
-            })
-            .catch(err => showAlert(`QR Scan failed: ${err.message}`));
+            uploadQrFile(qrFileInput.files[0]);
         }
     });
+
+    const qrDropArea = document.getElementById('qrDropArea');
+    if (qrDropArea) {
+        qrDropArea.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            qrDropArea.classList.add('drag-active');
+        });
+        qrDropArea.addEventListener('dragleave', () => {
+            qrDropArea.classList.remove('drag-active');
+        });
+        qrDropArea.addEventListener('drop', (e) => {
+            e.preventDefault();
+            qrDropArea.classList.remove('drag-active');
+            if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                uploadQrFile(e.dataTransfer.files[0]);
+            }
+        });
+    }
 
     submitQrTokenBtn.addEventListener('click', async () => {
         const token = qrRawText.value.trim();
