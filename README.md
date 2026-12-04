@@ -2,13 +2,13 @@
 
 An enterprise-style, multi-factor zero-trust cryptographic file exchange web application built with Flask, SQLAlchemy, cryptography/PyCryptodome, and OpenCV/MediaPipe biometrics.
 
-1. **Password-Derived Key Wrapping (PBKDF2-HMAC-SHA256 + AES-256-GCM)** prevents raw cryptographic key leakage in QR codes.
-2. **Dual Symmetric Ciphers (AES-128-CBC & Blowfish-CBC)** with PKCS7 padding and Encrypt-then-MAC **HMAC-SHA256** integrity verification.
-3. **Biometric Periocular/Eye-Scan Module** powered by facial/eye landmark localization, CLAHE normalization, spatial LBP histograms, and concentric annular ring statistics.
-4. **Active Blink Liveness Verification** using Eye Aspect Ratio (EAR) drop and recovery to thwart static photograph replays.
-5. **Server-Enforced 6-Step Receiver State Machine** strictly blocking out-of-order requests with HTTP 403.
-6. **Rate Limiting & Lockout Engine** (5 password failures or 3 eye mismatches lock the transfer for 15 minutes).
-7. **Immutable Sanitized Audit Logging** tracking all security events with zero secrets recorded.
+1. **Strict Role-Based Access Control (Sender vs. Receiver)** ensures senders can never decrypt or view transferred files, and receivers can only open transfers addressed to their account.
+2. **One-Time Receiver Eye Enrollment (`My Eye Profile`)** captures 20 quality frames + blink liveness once per receiver account, encrypts the template at rest (AES-256-GCM), and requires password + existing eye verification to change or delete.
+3. **Any-File Authenticated Encryption (AES-128-CBC & Blowfish-CBC + HMAC-SHA256)** encrypts raw bytes of any file type (PDF, PNG, DOCX, ZIP, TXT, CSV, XLSX, etc.) alongside authenticated filename, MIME, and size metadata.
+4. **Password-Derived Recipient-Bound Key Wrapping (PBKDF2-HMAC-SHA256 + AES-256-GCM)** seals keys, IVs, and recipient identity inside the QR envelope.
+5. **Server-Enforced 5-Step Receiver Flow (`LOGGED_IN -> TRANSFER_SELECTED -> PASSWORD_OK -> KEY_SHOWN -> EYE_VERIFIED -> DATA_VIEW`)** with 15-minute lockouts on 5 wrong passwords or 3 wrong eye scans.
+6. **Safe Browser Previews & Download-Only Protections** allow safe inline previews for images, PDF, text/CSV/JSON, and XLSX tables while forcing HTML/SVG/archives to download-only (`X-Content-Type-Options: nosniff`, `Content-Disposition: attachment`).
+7. **Immutable Sanitized Audit Logging & CSRF Protection** tracking security events with `ProxyFix` real client IP resolution and zero secrets recorded.
 8. **Accessible Light, Dark & System Themes** with WCAG AA+ contrast, inline SVG iconography, and theme-aware Chart.js visualizations.
 
 > **Webcam Biometric Scope:** Standard RGB webcams provide **periocular / eye-region recognition** under ambient visible-spectrum illumination. Medical-grade or forensic iris recognition (e.g., ISO/IEC 19794-6) requires dedicated Near-Infrared (NIR 700–900 nm) illumination and high-magnification IR optics.
@@ -43,11 +43,14 @@ python app.py
 The application will be available at **`http://127.0.0.1:5000`**.
 
 ### Optional Environment Variables
-- `SECRET_KEY`: Flask session signing secret (automatically generates a random 32-byte key per runtime if omitted).
+- `SECRET_KEY`: Flask session & CSRF signing secret (required in production; auto-generated locally if omitted).
+- `BIOMETRIC_SECRET_KEY`: Secret used to derive the AES-256-GCM key for stored biometric templates (required in production).
+- `DATABASE_URL`: SQLAlchemy database URL (PostgreSQL recommended on Render via `psycopg2-binary`; falls back to SQLite at `<DATA_DIR>/crypto_cp.db` if omitted).
+- `MAX_UPLOAD_MB`: Maximum upload size per file in MB (defaults to `25`).
+- `DEMO_MODE`: Set to `1` to seed one demo `sender` and one demo `receiver` when the `users` table is empty (reads `DEMO_SENDER_PASSWORD` and `DEMO_RECEIVER_PASSWORD` from env vars; never uses hard-coded passwords).
 - `PORT`: Server listening port (defaults to `5000`).
 - `FLASK_DEBUG`: Set to `1` only for local debugging (defaults to `0`).
-- `SESSION_COOKIE_SECURE`: Set to `1` when serving behind HTTPS.
-- `BIOMETRIC_SECRET_KEY`: Secret used to derive the AES-256-GCM key that encrypts stored biometric templates at rest.
+- `SESSION_COOKIE_SECURE`: Set to `1` when serving behind HTTPS (defaults to `1` in production).
 
 ---
 
@@ -61,43 +64,35 @@ The navigation bar includes an accessible three-state theme switcher (**Light**,
 
 ---
 
-## 3. Strict 6-Step Receiver State Machine
+## 3. Roles, Registration & Strict Authentication Flow
 
-All receiver endpoints validate progression via `ReceiverStateMachine`:
+### Accounts & Role Separation
+- Visit **`/register`** to create an account with role **`sender`** or **`receiver`** (or enable `DEMO_MODE=1` with `DEMO_SENDER_PASSWORD` and `DEMO_RECEIVER_PASSWORD` env vars to auto-seed `demo_sender` and `demo_receiver` on empty startup).
+- **Sender (`sender`):** Sees **Send File** (`/sender`) and **Sent Files** (`/sender/sent`). Cannot open `/receiver*` or decrypt any transfer (HTTP 403).
+- **Receiver (`receiver`):** Sees **Inbox** (`/receiver/inbox`) and **My Eye Profile** (`/receiver/enroll`). Cannot upload/send files (HTTP 403).
+- **Receiver One-Time Eye Enrollment (`/receiver/enroll`):** Required once after registration before any file can be opened. Captures 20 quality frames + blink liveness check. Re-enrolling or deleting an existing template requires **both** the receiver's login password and live verification against the current template.
 
-$$\text{INITIAL} \longrightarrow \text{QR\_OK} \longrightarrow \text{PASSWORD\_OK} \longrightarrow \text{KEY\_SHOWN} \longrightarrow \text{EYE\_ENROLLED} \longrightarrow \text{EYE\_VERIFIED} \longrightarrow \text{DATA\_VIEW}$$
+### Open-File State Machine (`ReceiverStateMachine`)
+For every incoming transfer, `transfer.recipient_id == session user` is verified on every request:
 
-| Step | State | Action & Security Enforcement | Out-of-Order Behavior |
+$$\text{LOGGED\_IN} \longrightarrow \text{TRANSFER\_SELECTED} \longrightarrow \text{PASSWORD\_OK} \longrightarrow \text{KEY\_SHOWN} \longrightarrow \text{EYE\_VERIFIED} \longrightarrow \text{DATA\_VIEW}$$
+
+| Step | State | Action & Security Enforcement | Out-of-Order / Wrong User |
 | :--- | :--- | :--- | :--- |
-| **1. QR Scan** | `QR_OK` | Scans/uploads QR image or pastes wrapped token. Verifies transfer ID & token integrity. | Re-initializes session |
-| **2. Password** | `PASSWORD_OK` | Unwraps AES/Blowfish key via PBKDF2 + AES-256-GCM. 5 failures lock transfer for 15 min. | HTTP 403 Forbidden |
-| **3. Secret Key** | `KEY_SHOWN` | Displays masked key & IV in monospace with explicit Reveal button and 30s auto-hide countdown. | HTTP 403 Forbidden |
-| **4. Eye Enroll** | `EYE_ENROLLED` | Captures 15–20 quality webcam frames (rejects dark/blurry/no-face frames) and encrypts template at rest. | HTTP 403 Forbidden |
-| **5. Eye Verify** | `EYE_VERIFIED` | Requires active blink (EAR drop & recovery) + cosine similarity $\ge 0.90$. 3 failures lock for 15 min. | HTTP 403 Forbidden |
-| **6. View Data** | `DATA_VIEW` | Verifies HMAC-SHA256, decrypts in memory, renders data table, and serves decrypted `.xlsx` download. | HTTP 403 Forbidden |
+| **1. Inbox / QR** | `TRANSFER_SELECTED` | Selects transfer from Inbox or scans recipient-bound QR token. | HTTP 403 Forbidden |
+| **2. Password** | `PASSWORD_OK` | Unwraps key/IV via PBKDF2 + AES-256-GCM. 5 failures lock transfer 15 min. | HTTP 403 / 423 |
+| **3. Secret Key** | `KEY_SHOWN` | Displays masked key & IV with Reveal toggle and 30s auto-hide countdown. | HTTP 403 Forbidden |
+| **4. Eye Verify** | `EYE_VERIFIED` | Live webcam blink liveness + cosine similarity $\ge 0.90$ vs enrolled template. 3 failures lock 15 min. | HTTP 403 / 423 |
+| **5. View & Download** | `DATA_VIEW` | Verifies HMAC-SHA256, decrypts in memory, renders safe preview (image/PDF/text/XLSX table; HTML & SVG strictly download-only), serves attachment download. | HTTP 403 Forbidden |
 
 ---
 
-## 4. End-to-End Demo Script
+## 4. End-to-End Walkthrough
 
-### Part A: Sender Portal (`http://127.0.0.1:5000/sender`)
-1. Click **"Load Sample Contract (.xlsx)"** (loads `data/sample_contract.xlsx` and pre-fills `CapstoneSecret#2026`), or drag-and-drop any `.xlsx` workbook.
-2. Select **AES-128-CBC** (or **Blowfish-CBC** to compare).
-3. Review the password strength meter (or enter your own passphrase, min 6 chars) and toggle visibility if desired.
-4. Click **"Encrypt File & Generate Wrapped QR"**.
-5. Review the resulting Transfer ID, CSV size, encryption time (ms), throughput (KB/s), and generated QR code. Download the QR PNG or `.enc` file, then click **"Proceed to Receiver Flow"**.
-
-### Part B: Receiver Portal (`http://127.0.0.1:5000/receiver`)
-1. **Step 1 (QR Scan):** Click **"Submit Token"** (auto-populated from your sender session), upload the saved QR PNG, or scan via webcam.
-2. **Step 2 (Password):** Enter `CapstoneSecret#2026` and click **"Verify & Unwrap Key"**.
-3. **Step 3 (Secret Key):** Observe the masked monospace key/IV. Click **"Reveal Key"** to inspect the hex values and watch the 30-second auto-hide countdown, then click **"Proceed to Step 4: Eye Scan Enrollment"**.
-4. **Step 4 (Eye Enroll):** Grant webcam access and click **"Start Eye Scan Capture"**. Keep your eyes centered in the guides until 20 quality frames are captured and encrypted.
-5. **Step 5 (Eye Verify):** Click **"Start Live Eye Verification"**, look at the webcam, and **blink naturally** when prompted. Once liveness and cosine similarity ($\ge 90\%$) pass, the flow advances automatically.
-6. **Step 6 (View Data):** Inspect the decrypted spreadsheet in the scrollable table and click **"Download Decrypted Excel (.xlsx)"**.
-
-### Part C: Performance Comparison & Audit Logs
-- Visit **`/comparison`** and click **"Run Benchmark"** to measure real-time AES-128-CBC vs Blowfish-CBC latency and throughput across 10 KB–1,000 KB payloads, and toggle Light/Dark mode to watch the Chart.js graphs update live.
-- Visit **`/admin/audit-logs`** to search and filter sanitized security events (`SUCCESS`, `FAILURE`, `LOCKED`, `403 BLOCKED`).
+1. **Receiver Registers & Enrolls Once:** Register a `receiver` account at `/register` -> complete 20-frame + blink eye enrollment at `/receiver/enroll`.
+2. **Sender Encrypts & Sends Any File:** Register/log in as `sender` -> open `/sender` -> search and select the eye-enrolled receiver -> choose any file (PDF, PNG, DOCX, ZIP, TXT, CSV, XLSX, etc., up to `MAX_UPLOAD_MB`) -> pick AES-128-CBC or Blowfish-CBC -> enter transfer passphrase -> click **Encrypt File & Send to Receiver**. Track status (`Sent` -> `Opened by receiver at ...` / `Locked`) on `/sender/sent`.
+3. **Receiver Authenticates & Decrypts:** Log in as the recipient `receiver` -> open `/receiver/inbox` -> click **Authenticate & Open** -> confirm selection or scan QR -> enter transfer passphrase -> inspect ephemeral key -> pass live blink + eye verification -> preview safely and click **Download File**.
+4. **Comparison & Audit Trail:** Logged-in users can benchmark AES-128-CBC vs Blowfish-CBC at `/comparison` and review their scoped sanitized events at `/admin/audit-logs`.
 
 ---
 
@@ -138,11 +133,13 @@ Because this full-stack Python Flask application bundles MediaPipe + OpenCV (>25
 | :--- | :--- | :--- |
 | `SECRET_KEY` | Yes | Random 32+ char hex secret (sessions & CSRF signing). App refuses to boot in production without it. |
 | `BIOMETRIC_SECRET_KEY` | Yes | Random 32+ char hex secret (AES-256-GCM biometric template key derivation). App refuses to boot in production without it. |
+| `DATABASE_URL` | Recommended | Managed PostgreSQL URL (survives restarts via `psycopg2-binary`). Falls back to SQLite when omitted. |
+| `MAX_UPLOAD_MB` | Optional | Maximum file upload size in MB (default `25`). |
+| `DEMO_MODE` | Optional | Set to `1` alongside `DEMO_SENDER_PASSWORD` and `DEMO_RECEIVER_PASSWORD` to seed demo accounts when the DB is empty. |
 | `FLASK_ENV` | Recommended | `production` |
 | `FLASK_DEBUG` | Recommended | `0` |
 | `SESSION_COOKIE_SECURE` | Recommended | `1` (defaults to `1` in production; both Vercel and Render serve HTTPS) |
-| `DATA_DIR` | Optional (Persistence) | Path to mounted Render Persistent Disk (e.g., `/var/data`) for `crypto_cp.db`, `encrypted/`, and `qrcodes/` (defaults to `./data`). |
-| `DATABASE_URL` | Optional | SQLAlchemy connection string (defaults to `sqlite:///<DATA_DIR>/crypto_cp.db`). |
+| `DATA_DIR` | Optional (Persistence) | Path to mounted Render Persistent Disk (e.g., `/var/data`) for encrypted `.enc` and QR files (defaults to `./data`). |
 
 ### Reading Logs & Optional Keep-Alive
 - **Render Build Logs:** Open Render Dashboard -> service -> **Logs** -> filter **Build**. If `mediapipe` pulls non-headless `opencv-contrib-python` and triggers `ImportError: libGL.so.1` on minimal Linux, set **Build Command** to:

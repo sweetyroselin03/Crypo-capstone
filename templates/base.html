@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>{% block title %}CryptoKey Exchange | Secure QR & Biometric File Sharing{% endblock %}</title>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230f4c81' stroke-width='2'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3C/svg%3E">
     <script>
@@ -64,22 +65,51 @@
                     <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
                     <span>Home</span>
                 </a>
-                <a href="/sender" class="nav-item {% if request.path == '/sender' %}active{% endif %}">
-                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                    <span>Sender</span>
-                </a>
-                <a href="/receiver" class="nav-item {% if request.path == '/receiver' %}active{% endif %}">
-                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-                    <span>Receiver</span>
-                </a>
-                <a href="/comparison" class="nav-item {% if request.path == '/comparison' %}active{% endif %}">
-                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
-                    <span>Comparison</span>
-                </a>
-                <a href="/admin/audit-logs" class="nav-item {% if request.path == '/admin/audit-logs' %}active{% endif %}">
-                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-                    <span>Audit Logs</span>
-                </a>
+
+                {% if current_user %}
+                    {% if current_user.role == 'sender' %}
+                        <a href="/sender" class="nav-item {% if request.path == '/sender' %}active{% endif %}">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                            <span>Send File</span>
+                        </a>
+                        <a href="/sender/sent" class="nav-item {% if request.path == '/sender/sent' %}active{% endif %}">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                            <span>Sent Files</span>
+                        </a>
+                    {% else %}
+                        <a href="/receiver/inbox" class="nav-item {% if request.path == '/receiver/inbox' or request.path == '/receiver' %}active{% endif %}">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+                            <span>Inbox</span>
+                        </a>
+                        <a href="/receiver/enroll" class="nav-item {% if request.path == '/receiver/enroll' %}active{% endif %}">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                            <span>My Eye Profile</span>
+                        </a>
+                    {% endif %}
+                    <a href="/comparison" class="nav-item {% if request.path == '/comparison' %}active{% endif %}">
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+                        <span>Comparison</span>
+                    </a>
+                    <a href="/admin/audit-logs" class="nav-item {% if request.path == '/admin/audit-logs' %}active{% endif %}">
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                        <span>Audit Logs</span>
+                    </a>
+                    <span class="nav-user-pill">
+                        <span>{{ current_user.username }}</span>
+                        <span class="badge badge-primary">{{ current_user.role|title }}</span>
+                    </span>
+                    <form method="post" action="/logout" class="nav-logout-form">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="btn btn-sm btn-outline">Logout</button>
+                    </form>
+                {% else %}
+                    <a href="/login" class="nav-item {% if request.path == '/login' %}active{% endif %}">
+                        <span>Login</span>
+                    </a>
+                    <a href="/register" class="nav-item {% if request.path == '/register' %}active{% endif %}">
+                        <span>Register</span>
+                    </a>
+                {% endif %}
             </nav>
         </div>
     </header>
@@ -87,7 +117,7 @@
     <main id="mainContent" class="main-wrapper" tabindex="-1">
         {% with messages = get_flashed_messages(with_categories=true) %}
             {% if messages %}
-                <div role="status" aria-live="polite">
+                <div role="status" aria-live="polite" style="margin-bottom: var(--space-4);">
                     {% for category, message in messages %}
                         <div class="alert-box alert-{{ category if category in ['success', 'warning', 'danger', 'info'] else 'info' }}">
                             <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
@@ -112,6 +142,15 @@
 
     <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
     <script>
+        window.getCsrfToken = function () {
+            var meta = document.querySelector('meta[name="csrf-token"]');
+            return meta ? meta.getAttribute('content') : '';
+        };
+        window.csrfHeaders = function (extra) {
+            var h = Object.assign({}, extra || {});
+            h['X-CSRFToken'] = window.getCsrfToken();
+            return h;
+        };
         window.showToast = function (message, type) {
             var region = document.getElementById('globalToastRegion');
             if (!region) return;

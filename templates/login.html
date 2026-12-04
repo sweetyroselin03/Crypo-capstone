@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+
+{% block title %}Login | Crypto-CP{% endblock %}
+
+{% block content %}
+<section class="card auth-card" aria-labelledby="loginHeading">
+    <div class="card-header">
+        <h1 id="loginHeading" style="font-size: var(--text-xl); display: flex; align-items: center; gap: var(--space-2);">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>Sign In to Crypto-CP</span>
+        </h1>
+        <span class="badge badge-info">Role-Protected</span>
+    </div>
+
+    <div class="panel-body">
+        <form method="post" action="/login">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            {% if request.args.get('next') %}
+                <input type="hidden" name="next" value="{{ request.args.get('next') }}">
+            {% endif %}
+
+            <div class="form-group">
+                <label for="loginIdentifier">Username or Email</label>
+                <input type="text" id="loginIdentifier" name="identifier" class="form-control" required autocomplete="username" placeholder="Enter username or email">
+            </div>
+
+            <div class="form-group">
+                <label for="loginPassword">Account Password</label>
+                <input type="password" id="loginPassword" name="password" class="form-control" required autocomplete="current-password" placeholder="Enter account password">
+            </div>
+
+            <button type="submit" class="btn btn-primary btn-block btn-large" id="loginSubmitBtn">
+                <span>Sign In</span>
+            </button>
+        </form>
+
+        {% if demo_accounts %}
+        <div class="security-notice info-notice" style="margin-top: var(--space-4);">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+            <div>
+                <strong>Demo Mode Active:</strong> Seeded demo accounts available:
+                {% for role_label, uname, uemail in demo_accounts %}
+                    <div><code>{{ uname }}</code> ({{ role_label }} &bull; {{ uemail }})</div>
+                {% endfor %}
+            </div>
+        </div>
+        {% endif %}
+
+        <p class="text-muted text-center" style="margin-top: var(--space-4); font-size: var(--text-sm);">
+            Need an account? <a href="/register">Register as Sender or Receiver</a>
+        </p>
+    </div>
+</section>
+{% endblock %}

@@ -4,58 +4,77 @@
 <section class="hero-section">
     <div class="hero-eyebrow">
         <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        <span>AES-128-CBC &amp; Blowfish-CBC • Zero-Trust Key Exchange</span>
+        <span>AES-128-CBC &amp; Blowfish-CBC &bull; RBAC Zero-Trust Key Exchange</span>
     </div>
     <h1 class="hero-title">
         QR Code-Based Secure Key Exchange with Biometric Eye-Scan Authentication
     </h1>
     <p class="hero-subtitle">
-        Encrypt Excel workbooks with authenticated symmetric cryptography, protect the transfer key inside a password-wrapped QR envelope, and enforce a strict 6-step verification flow before decryption.
+        Encrypt any file type with authenticated symmetric cryptography, address transfers strictly to enrolled receivers, wrap keys under a passphrase in a bound QR envelope, and enforce multi-factor eye verification before decryption.
     </p>
 
     <div class="cta-actions">
-        <a href="/sender" class="btn btn-primary btn-large">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-            <span>Sender: Encrypt &amp; Share</span>
-        </a>
-        <a href="/receiver" class="btn btn-secondary btn-large">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-            <span>Receiver: Authenticate &amp; Decrypt</span>
-        </a>
+        {% if current_user %}
+            {% if current_user.role == 'sender' %}
+                <a href="/sender" class="btn btn-primary btn-large">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                    <span>Send Encrypted File</span>
+                </a>
+                <a href="/sender/sent" class="btn btn-secondary btn-large">
+                    <span>View Sent Files</span>
+                </a>
+            {% else %}
+                <a href="/receiver/inbox" class="btn btn-primary btn-large">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+                    <span>Open Receiver Inbox</span>
+                </a>
+                <a href="/receiver/enroll" class="btn btn-secondary btn-large">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    <span>My Eye Profile</span>
+                </a>
+            {% endif %}
+        {% else %}
+            <a href="/login" class="btn btn-primary btn-large">
+                <span>Sign In to Continue</span>
+            </a>
+            <a href="/register" class="btn btn-secondary btn-large">
+                <span>Create Sender / Receiver Account</span>
+            </a>
+        {% endif %}
     </div>
 </section>
 
 <section class="architecture-grid" aria-label="Security architecture highlights">
     <article class="card arch-card">
         <div class="card-icon" aria-hidden="true">
-            <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+            <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
         </div>
-        <h3>Password-Wrapped QR Exchange</h3>
-        <p>Plaintext keys never appear in QR codes. Encryption keys and IVs are sealed with AES-256-GCM under a 200,000-iteration PBKDF2-HMAC-SHA256 key.</p>
+        <h3>Strict Sender / Receiver Separation</h3>
+        <p>Role-based access control isolates Senders and Receivers. Senders can never decrypt transferred payloads; recipients can only open transfers addressed to their account.</p>
     </article>
 
     <article class="card arch-card">
         <div class="card-icon" aria-hidden="true">
-            <svg class="icon icon-lg" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
         </div>
-        <h3>Encrypt-then-MAC Integrity</h3>
-        <p>Supports both AES-128-CBC and Blowfish-CBC with PKCS7 padding. Every ciphertext carries an HMAC-SHA256 tag verified prior to decryption.</p>
+        <h3>Password-Wrapped Bound QR</h3>
+        <p>Encryption keys, IVs, and recipient identity are sealed with AES-256-GCM under a 200,000-iteration PBKDF2-HMAC-SHA256 passphrase key.</p>
     </article>
 
     <article class="card arch-card">
         <div class="card-icon" aria-hidden="true">
             <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
         </div>
-        <h3>Eye-Region Biometrics &amp; Liveness</h3>
-        <p>Enrolls 15–20 quality webcam frames with CLAHE normalization and LBP + radial ring embeddings, then verifies a natural blink challenge.</p>
+        <h3>One-Time Eye Enrollment &amp; Verify</h3>
+        <p>Receivers enroll their eyes once (20 frames + blink liveness), stored encrypted via AES-256-GCM. Opening any transfer verifies live eye match (&ge; 90%) against that profile.</p>
     </article>
 
     <article class="card arch-card">
         <div class="card-icon" aria-hidden="true">
-            <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+            <svg class="icon icon-lg" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
         </div>
-        <h3>Server-Enforced State Machine</h3>
-        <p>Session states advance strictly in sequence. Out-of-order API requests return HTTP 403, and repeated failures trigger 15-minute lockouts.</p>
+        <h3>Any-File Authenticated Encryption</h3>
+        <p>Supports PDF, images, DOCX, ZIP, TXT, CSV, XLSX, and binary files. Original filename, MIME type, and size are encrypted and HMAC-SHA256 verified inside the ciphertext package.</p>
     </article>
 </section>
 
@@ -63,17 +82,25 @@
     <div class="card-header">
         <h2 id="flowHeading">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-            <span>6-Step Receiver Authentication Flow</span>
+            <span>End-to-End Multi-Factor Authentication Flow</span>
         </h2>
-        <span class="badge badge-primary">Server-Enforced Order</span>
+        <span class="badge badge-primary">Server-Enforced Sequence</span>
     </div>
 
     <div class="steps-flow">
+        <div class="flow-step is-biometric">
+            <span class="step-num">0</span>
+            <div class="step-details">
+                <strong>Eye Enrollment</strong>
+                <small>Once per receiver profile</small>
+            </div>
+        </div>
+
         <div class="flow-step">
             <span class="step-num">1</span>
             <div class="step-details">
-                <strong>QR Scan</strong>
-                <small>Camera, image, or token</small>
+                <strong>Inbox / QR</strong>
+                <small>Recipient-bound selection</small>
             </div>
         </div>
 
@@ -96,31 +123,18 @@
         <div class="flow-step is-biometric">
             <span class="step-num">4</span>
             <div class="step-details">
-                <strong>Eye Enroll</strong>
-                <small>Biometric layer: 20 frames</small>
-            </div>
-        </div>
-
-        <div class="flow-step is-biometric">
-            <span class="step-num">5</span>
-            <div class="step-details">
                 <strong>Eye Verify</strong>
-                <small>Biometric layer: blink &amp; match</small>
+                <small>Blink liveness &amp; match</small>
             </div>
         </div>
 
         <div class="flow-step">
-            <span class="step-num">6</span>
+            <span class="step-num">5</span>
             <div class="step-details">
-                <strong>View Data</strong>
-                <small>Decrypt &amp; export .xlsx</small>
+                <strong>View &amp; Download</strong>
+                <small>Safe preview + attachment</small>
             </div>
         </div>
-    </div>
-
-    <div class="flow-biometric-note">
-        <svg class="icon icon-sm text-primary" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-        <span>Note: Steps 4 and 5 enforce the biometric periocular authentication and active blink liveness layers before file decryption is permitted.</span>
     </div>
 </section>
 {% endblock %}

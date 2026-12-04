@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+
+{% block title %}Register | Crypto-CP{% endblock %}
+
+{% block content %}
+<section class="card auth-card" aria-labelledby="registerHeading">
+    <div class="card-header">
+        <h1 id="registerHeading" style="font-size: var(--text-xl); display: flex; align-items: center; gap: var(--space-2);">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>Create Account</span>
+        </h1>
+        <span class="badge badge-primary">PBKDF2-SHA256</span>
+    </div>
+
+    <div class="panel-body">
+        <form method="post" action="/register">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            <div class="form-group">
+                <label for="regUsername">Username</label>
+                <input type="text" id="regUsername" name="username" value="{{ form_username or '' }}" class="form-control" required minlength="3" maxlength="32" pattern="[a-z0-9_.\-]{3,32}" autocomplete="username" placeholder="lowercase_username">
+                <small class="form-help">3–32 characters: lowercase letters, numbers, _, ., -</small>
+            </div>
+
+            <div class="form-group">
+                <label for="regEmail">Email Address</label>
+                <input type="email" id="regEmail" name="email" value="{{ form_email or '' }}" class="form-control" required autocomplete="email" placeholder="you@example.com">
+            </div>
+
+            <fieldset class="form-group" style="border: none;">
+                <legend class="field-label">Select Account Role (Permanent)</legend>
+                <div class="cipher-selector" role="radiogroup" aria-label="Account Role">
+                    <label class="radio-card {% if (form_role or 'sender') == 'sender' %}selected{% endif %}">
+                        <input type="radio" name="role" value="sender" {% if (form_role or 'sender') == 'sender' %}checked{% endif %}>
+                        <span class="radio-content">
+                            <span class="radio-title">Sender</span>
+                            <span class="radio-desc">Encrypt &amp; send files to enrolled receivers. Cannot decrypt transfers.</span>
+                        </span>
+                    </label>
+                    <label class="radio-card {% if form_role == 'receiver' %}selected{% endif %}">
+                        <input type="radio" name="role" value="receiver" {% if form_role == 'receiver' %}checked{% endif %}>
+                        <span class="radio-content">
+                            <span class="radio-title">Receiver</span>
+                            <span class="radio-desc">Enroll eye biometrics once, then verify &amp; decrypt incoming files.</span>
+                        </span>
+                    </label>
+                </div>
+            </fieldset>
+
+            <div class="form-group">
+                <label for="regPassword">Password (min 8 characters)</label>
+                <input type="password" id="regPassword" name="password" class="form-control" required minlength="8" autocomplete="new-password" placeholder="Choose a strong password">
+            </div>
+
+            <div class="form-group">
+                <label for="regConfirm">Confirm Password</label>
+                <input type="password" id="regConfirm" name="confirm_password" class="form-control" required minlength="8" autocomplete="new-password" placeholder="Repeat password">
+            </div>
+
+            <button type="submit" class="btn btn-primary btn-block btn-large" id="registerSubmitBtn">
+                <span>Create Account</span>
+            </button>
+        </form>
+
+        <p class="text-muted text-center" style="margin-top: var(--space-4); font-size: var(--text-sm);">
+            Already registered? <a href="/login">Sign in</a>
+        </p>
+    </div>
+</section>
+{% endblock %}

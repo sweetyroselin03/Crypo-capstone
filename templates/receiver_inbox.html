@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+
+{% block title %}Receiver Inbox | Crypto-CP{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div class="header-icon" aria-hidden="true">
+        <svg class="icon icon-lg" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+    </div>
+    <div>
+        <h1>Receiver Inbox</h1>
+        <p>Only transfers addressed specifically to your account appear here. Opening any file enforces recipient ownership, transfer password, and live eye verification.</p>
+    </div>
+</div>
+
+{% if not is_biometric_enrolled %}
+<div class="alert-box alert-warning" role="alert" id="enrollmentRequiredBanner" style="margin-bottom: var(--space-5);">
+    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+    <div style="flex: 1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3);">
+        <span><strong>Biometric Enrollment Required:</strong> You must complete your one-time eye-scan enrollment before you can open or decrypt any incoming file.</span>
+        <a href="/receiver/enroll" class="btn btn-primary btn-sm" id="goToEnrollBtn">Complete Eye Enrollment</a>
+    </div>
+</div>
+{% endif %}
+
+<section class="card" aria-labelledby="inboxHeading">
+    <div class="card-header">
+        <h2 id="inboxHeading">
+            <span>Incoming Encrypted Transfers ({{ transfers|length }})</span>
+        </h2>
+        {% if is_biometric_enrolled %}
+            <a href="/receiver" class="btn btn-outline btn-sm">Scan QR Token Manually</a>
+        {% endif %}
+    </div>
+
+    <div class="panel-body">
+        <div class="table-container" tabindex="0" role="region" aria-label="Receiver encrypted transfers inbox">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Transfer ID</th>
+                        <th>Sender</th>
+                        <th>Cipher</th>
+                        <th>Size</th>
+                        <th>Status</th>
+                        <th>Received At (UTC)</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% if transfers %}
+                        {% for t in transfers %}
+                        <tr>
+                            <td><code>{{ t.id }}</code></td>
+                            <td>
+                                <strong>{{ t.sender_username }}</strong><br>
+                                <small class="text-muted">{{ t.sender_email }}</small>
+                            </td>
+                            <td><span class="badge {% if t.cipher_type == 'AES' %}badge-success{% else %}badge-warning{% endif %}">{{ t.cipher_type }}</span></td>
+                            <td class="mono">{{ "%.2f"|format(t.size_kb) }} KB</td>
+                            <td>
+                                {% if t.status == 'opened' %}
+                                    <span class="badge badge-success">Opened</span>
+                                {% elif t.status == 'locked' %}
+                                    <span class="badge badge-danger">Locked</span>
+                                {% else %}
+                                    <span class="badge badge-info">Unread</span>
+                                {% endif %}
+                            </td>
+                            <td class="mono"><small>{{ t.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</small></td>
+                            <td>
+                                {% if not is_biometric_enrolled %}
+                                    <button type="button" class="btn btn-sm btn-outline" disabled title="Complete eye enrollment first">Enroll Eyes First</button>
+                                {% elif t.status == 'locked' %}
+                                    <button type="button" class="btn btn-sm btn-outline" disabled>Locked (15 min)</button>
+                                {% else %}
+                                    <a href="/receiver?transfer_id={{ t.id }}" class="btn btn-sm btn-primary">Authenticate &amp; Open</a>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    {% else %}
+                        <tr>
+                            <td colspan="7" class="text-center text-muted">No encrypted transfers have been sent to your account yet.</td>
+                        </tr>
+                    {% endif %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</section>
+{% endblock %}

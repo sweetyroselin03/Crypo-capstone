@@ -5,12 +5,18 @@
 {% block content %}
 <section class="card error-card" aria-labelledby="err403Title">
     <div class="error-code">403</div>
-    <h1 id="err403Title">Access Denied / Out-of-Order Request</h1>
+    <h1 id="err403Title">Access Denied / Forbidden</h1>
     <p class="text-muted" style="margin: 1rem 0 1.5rem;">
-        {{ error_message or "You attempted to access a protected step before completing the required authentication sequence." }}
+        {{ error_message or "You do not have permission for this action, or attempted an out-of-order step in the authentication sequence." }}
     </p>
     <div class="cta-actions">
-        <a href="/receiver" class="btn btn-primary">Start Receiver Flow</a>
+        {% if current_user and current_user.role == 'sender' %}
+            <a href="/sender" class="btn btn-primary">Sender Portal</a>
+        {% elif current_user and current_user.role == 'receiver' %}
+            <a href="/receiver/inbox" class="btn btn-primary">Receiver Inbox</a>
+        {% else %}
+            <a href="/login" class="btn btn-primary">Sign In</a>
+        {% endif %}
         <a href="/" class="btn btn-secondary">Return Home</a>
     </div>
 </section>

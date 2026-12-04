@@ -1,7 +1,5 @@
 document.addEventListener('DOMContentLoaded', () => {
-    let currentStep = 1;
     let activeStream = null;
-    let enrollInterval = null;
     let verifyInterval = null;
     let countdownInterval = null;
     let lockoutTimerInterval = null;
@@ -12,11 +10,7 @@ document.addEventListener('DOMContentLoaded', () => {
         check: '<svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
         alert: '<svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
         info: '<svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>',
-        eye: '<svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
-        eyeOff: '<svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
-        copy: '<svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
         spinner: '<svg class="icon icon-sm icon-spin" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>',
-        camera: '<svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
         lock: '<svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>'
     };
 
@@ -31,8 +25,7 @@ document.addEventListener('DOMContentLoaded', () => {
         2: document.getElementById('stepIndicator2'),
         3: document.getElementById('stepIndicator3'),
         4: document.getElementById('stepIndicator4'),
-        5: document.getElementById('stepIndicator5'),
-        6: document.getElementById('stepIndicator6')
+        5: document.getElementById('stepIndicator5')
     };
 
     const stepPanels = {
@@ -40,8 +33,7 @@ document.addEventListener('DOMContentLoaded', () => {
         2: document.getElementById('panelStep2'),
         3: document.getElementById('panelStep3'),
         4: document.getElementById('panelStep4'),
-        5: document.getElementById('panelStep5'),
-        6: document.getElementById('panelStep6')
+        5: document.getElementById('panelStep5')
     };
 
     function escapeHtml(value) {
@@ -70,22 +62,22 @@ document.addEventListener('DOMContentLoaded', () => {
         if (lockoutMessage) lockoutMessage.textContent = message;
 
         let secondsLeft = 15 * 60;
-        const match = /(\d+)\s*min/.exec(message);
+        const match = /(\d+)\s*min/.exec(message || '');
         if (match) secondsLeft = parseInt(match[1], 10) * 60;
 
         if (lockoutTimerInterval) clearInterval(lockoutTimerInterval);
-        const renderLockClock = () => {
+        const renderClock = () => {
             const m = Math.floor(secondsLeft / 60);
             const s = secondsLeft % 60;
             if (lockoutTimerText) {
                 lockoutTimerText.textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')} remaining`;
             }
         };
-        renderLockClock();
+        renderClock();
         lockoutTimerInterval = setInterval(() => {
             if (secondsLeft > 0) {
                 secondsLeft--;
-                renderLockClock();
+                renderClock();
             } else {
                 clearInterval(lockoutTimerInterval);
             }
@@ -93,10 +85,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function setStep(stepNumber) {
-        currentStep = stepNumber;
         hideAlert();
-
-        for (let i = 1; i <= 6; i++) {
+        for (let i = 1; i <= 5; i++) {
             stepPanels[i].style.display = (i === stepNumber) ? 'block' : 'none';
             const indicator = stepIndicators[i];
             const circle = indicator.querySelector('.step-circle');
@@ -113,9 +103,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 indicator.classList.add('active');
                 indicator.removeAttribute('aria-disabled');
                 indicator.setAttribute('aria-current', 'step');
+                if (circle) circle.textContent = String(i);
                 if (tag) tag.textContent = 'Active';
             } else {
                 indicator.setAttribute('aria-disabled', 'true');
+                if (circle) circle.textContent = String(i);
                 if (tag) tag.textContent = 'Locked';
             }
         }
@@ -127,15 +119,17 @@ document.addEventListener('DOMContentLoaded', () => {
             activeStream.getTracks().forEach(track => track.stop());
             activeStream = null;
         }
-        if (enrollInterval) clearInterval(enrollInterval);
-        if (verifyInterval) clearInterval(verifyInterval);
+        if (verifyInterval) {
+            clearInterval(verifyInterval);
+            verifyInterval = null;
+        }
     }
 
     async function startCamera(videoElement) {
         await stopCamera();
         try {
             if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-                throw new Error('Browser camera API unavailable (use image upload or HTTPS)');
+                throw new Error('Browser camera API unavailable (requires HTTPS or localhost)');
             }
             const stream = await navigator.mediaDevices.getUserMedia({
                 video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
@@ -144,7 +138,7 @@ document.addEventListener('DOMContentLoaded', () => {
             activeStream = stream;
             return true;
         } catch (err) {
-            showAlert(`Camera unavailable: ${err.message}. Use QR upload or token fallback where supported.`, 'danger');
+            showAlert(`Camera permission denied or unavailable: ${err.message}. Grant webcam access to complete biometric verification.`, 'danger');
             return false;
         }
     }
@@ -159,8 +153,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // ==========================================
-    // STEP 1: QR Scan
+    // STEP 1: Select Transfer / Scan QR
     // ==========================================
+    const confirmInboxTransferBtn = document.getElementById('confirmInboxTransferBtn');
     const qrVideo = document.getElementById('qrVideo');
     const qrCanvas = document.getElementById('qrCanvas');
     const startQrCameraBtn = document.getElementById('startQrCameraBtn');
@@ -170,10 +165,37 @@ document.addEventListener('DOMContentLoaded', () => {
     const qrRawText = document.getElementById('qrRawText');
     const submitQrTokenBtn = document.getElementById('submitQrTokenBtn');
 
-    try {
-        const cachedToken = sessionStorage.getItem('last_qr_payload');
-        if (cachedToken) qrRawText.value = cachedToken;
-    } catch (e) {}
+    function handleStep1Success(data) {
+        document.getElementById('step2TransferId').textContent = data.transfer_id;
+        showAlert(`Transfer selected: ${data.transfer_id} (${data.cipher}-CBC, ${data.size_kb} KB)`, 'success');
+        setTimeout(() => setStep(2), 400);
+    }
+
+    if (confirmInboxTransferBtn) {
+        confirmInboxTransferBtn.addEventListener('click', async () => {
+            const tid = confirmInboxTransferBtn.getAttribute('data-transfer-id');
+            confirmInboxTransferBtn.disabled = true;
+            try {
+                const res = await fetch('/api/receiver/select-transfer', {
+                    method: 'POST',
+                    headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ transfer_id: tid })
+                });
+                const data = await window.parseJsonResponse(res);
+                if (data.success) {
+                    handleStep1Success(data);
+                } else if (res.status === 423) {
+                    showLockoutScreen(data.error);
+                } else {
+                    showAlert(data.error || 'Could not select transfer.');
+                    confirmInboxTransferBtn.disabled = false;
+                }
+            } catch (err) {
+                showAlert(err.message);
+                confirmInboxTransferBtn.disabled = false;
+            }
+        });
+    }
 
     startQrCameraBtn.addEventListener('click', async () => {
         const ok = await startCamera(qrVideo);
@@ -196,14 +218,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (frameB64) {
             fetch('/api/receiver/qr-scan', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify({ qr_image_b64: frameB64 })
             })
             .then(res => window.parseJsonResponse(res).then(data => ({ status: res.status, data })))
             .then(({ status, data }) => {
                 if (data.success) {
                     stopCamera();
-                    handleQrSuccess(data);
+                    handleStep1Success(data);
                 } else if (status === 423) {
                     showLockoutScreen(data.error);
                 } else if (activeStream) {
@@ -227,12 +249,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
             fetch('/api/receiver/qr-scan', {
                 method: 'POST',
+                headers: window.csrfHeaders(),
                 body: formData
             })
             .then(res => window.parseJsonResponse(res).then(data => ({ status: res.status, data })))
             .then(({ status, data }) => {
                 if (data.success) {
-                    handleQrSuccess(data);
+                    handleStep1Success(data);
                 } else if (status === 423) {
                     showLockoutScreen(data.error);
                 } else {
@@ -249,19 +272,17 @@ document.addEventListener('DOMContentLoaded', () => {
             showAlert('Please paste a wrapped QR payload token.');
             return;
         }
-
         submitQrTokenBtn.disabled = true;
         submitQrTokenBtn.innerHTML = ICONS.spinner + '<span>Validating...</span>';
-
         try {
             const res = await fetch('/api/receiver/qr-scan', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify({ qr_payload: token })
             });
             const data = await window.parseJsonResponse(res);
             if (data.success) {
-                handleQrSuccess(data);
+                handleStep1Success(data);
             } else if (res.status === 423) {
                 showLockoutScreen(data.error);
             } else {
@@ -271,15 +292,9 @@ document.addEventListener('DOMContentLoaded', () => {
             showAlert(`Submission failed: ${err.message}`);
         } finally {
             submitQrTokenBtn.disabled = false;
-            submitQrTokenBtn.innerHTML = ICONS.check + '<span>Submit Token</span>';
+            submitQrTokenBtn.textContent = 'Submit QR Token';
         }
     });
-
-    function handleQrSuccess(data) {
-        document.getElementById('step2TransferId').textContent = data.transfer_id;
-        showAlert(`QR verified for Transfer ID: ${data.transfer_id} (${data.cipher}-CBC)`, 'success');
-        setTimeout(() => setStep(2), 500);
-    }
 
     // ==========================================
     // STEP 2: Password Verification
@@ -293,9 +308,7 @@ document.addEventListener('DOMContentLoaded', () => {
     toggleRecvPwdBtn.addEventListener('click', () => {
         const isHidden = receiverPassword.type === 'password';
         receiverPassword.type = isHidden ? 'text' : 'password';
-        toggleRecvPwdBtn.innerHTML = isHidden ? ICONS.eyeOff : ICONS.eye;
         toggleRecvPwdBtn.setAttribute('aria-pressed', isHidden ? 'true' : 'false');
-        toggleRecvPwdBtn.setAttribute('aria-label', isHidden ? 'Hide password' : 'Show password');
     });
 
     passwordForm.addEventListener('submit', async (e) => {
@@ -305,35 +318,30 @@ document.addEventListener('DOMContentLoaded', () => {
 
         verifyPasswordBtn.disabled = true;
         verifyPasswordBtn.innerHTML = ICONS.spinner + '<span>Unwrapping Key...</span>';
-
         try {
-            const response = await fetch('/api/receiver/verify-password', {
+            const res = await fetch('/api/receiver/verify-password', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify({ password: pwd })
             });
-
-            const data = await window.parseJsonResponse(response);
-
+            const data = await window.parseJsonResponse(res);
             if (data.success) {
                 showAlert('Password verified. Proceeding to secret key reveal.', 'success');
                 await loadSecretKey();
-            } else if (response.status === 423 || data.error.toLowerCase().includes('locked')) {
-                attemptsLeftLabel.textContent = 'TRANSFER LOCKED. Try again in 15 minutes.';
+            } else if (res.status === 423 || (data.error || '').toLowerCase().includes('locked')) {
+                attemptsLeftLabel.textContent = 'TRANSFER LOCKED (15 min).';
                 attemptsLeftLabel.className = 'attempts-indicator text-danger';
                 showLockoutScreen(data.error);
             } else {
                 const match = /(\d+)\s*attempt/.exec(data.error || '');
-                if (match) {
-                    attemptsLeftLabel.textContent = `Attempts remaining: ${match[1]}`;
-                }
+                if (match) attemptsLeftLabel.textContent = `Attempts remaining: ${match[1]}`;
                 showAlert(data.error || 'Password verification failed');
             }
         } catch (err) {
             showAlert(`Password verification failed: ${err.message}`);
         } finally {
             verifyPasswordBtn.disabled = false;
-            verifyPasswordBtn.innerHTML = ICONS.lock + '<span>Verify &amp; Unwrap Key</span>';
+            verifyPasswordBtn.textContent = 'Verify & Unwrap Key';
         }
     });
 
@@ -347,7 +355,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const copyKeyBtn = document.getElementById('copyKeyBtn');
     const countdownTimer = document.getElementById('countdownTimer');
     const countdownBar = document.getElementById('countdownBar');
-    const proceedToEnrollBtn = document.getElementById('proceedToEnrollBtn');
+    const proceedToVerifyBtn = document.getElementById('proceedToVerifyBtn');
 
     async function loadSecretKey() {
         try {
@@ -357,7 +365,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 showAlert(`Failed to retrieve secret key: ${data.error}`);
                 return;
             }
-
             secretKeyData = data;
             keyCipher.textContent = `${data.cipher}-CBC`;
             isKeyMasked = true;
@@ -377,13 +384,13 @@ document.addEventListener('DOMContentLoaded', () => {
             ivVal.textContent = '••••••••••••••••••••••••••••••••';
             keyVal.classList.add('masked-code');
             ivVal.classList.add('masked-code');
-            revealKeyBtn.innerHTML = ICONS.eye + '<span>Reveal Key</span>';
+            revealKeyBtn.textContent = 'Reveal Key';
         } else {
             keyVal.textContent = secretKeyData.key_hex;
             ivVal.textContent = secretKeyData.iv_hex;
             keyVal.classList.remove('masked-code');
             ivVal.classList.remove('masked-code');
-            revealKeyBtn.innerHTML = ICONS.eyeOff + '<span>Mask Key</span>';
+            revealKeyBtn.textContent = 'Mask Key';
         }
     }
 
@@ -398,15 +405,15 @@ document.addEventListener('DOMContentLoaded', () => {
             if (navigator.clipboard && navigator.clipboard.writeText) {
                 await navigator.clipboard.writeText(secretKeyData.key_hex);
             } else {
-                throw new Error('Clipboard API unavailable');
+                throw new Error('Clipboard unavailable');
             }
-            copyKeyBtn.innerHTML = ICONS.check + '<span>Copied</span>';
+            copyKeyBtn.textContent = 'Copied';
             if (window.showToast) window.showToast('Key hex copied to clipboard.', 'info');
             setTimeout(() => {
-                copyKeyBtn.innerHTML = ICONS.copy + '<span>Copy Key Hex</span>';
+                copyKeyBtn.textContent = 'Copy Key Hex';
             }, 2000);
         } catch (err) {
-            showAlert('Could not copy automatically. Reveal and copy the key manually.', 'info');
+            showAlert('Clipboard access blocked. Reveal and copy manually.', 'info');
         }
     });
 
@@ -419,8 +426,7 @@ document.addEventListener('DOMContentLoaded', () => {
         countdownInterval = setInterval(() => {
             remaining--;
             countdownTimer.textContent = remaining;
-            const pct = (remaining / totalSeconds) * 100;
-            countdownBar.style.width = `${Math.max(0, pct)}%`;
+            countdownBar.style.width = `${Math.max(0, (remaining / totalSeconds) * 100)}%`;
 
             if (remaining <= 0) {
                 clearInterval(countdownInterval);
@@ -433,145 +439,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }, 1000);
     }
 
-    proceedToEnrollBtn.addEventListener('click', () => {
+    proceedToVerifyBtn.addEventListener('click', async () => {
         if (countdownInterval) clearInterval(countdownInterval);
         setStep(4);
-        initEnrollmentStep();
+        await initVerificationStep();
     });
 
     // ==========================================
-    // STEP 4: Eye Scan Enrollment
-    // ==========================================
-    const enrollVideo = document.getElementById('enrollVideo');
-    const enrollCanvas = document.getElementById('enrollCanvas');
-    const enrollProgressBar = document.getElementById('enrollProgressBar');
-    const enrollProgressLabel = document.getElementById('enrollProgressLabel');
-    const enrollProgressRing = document.getElementById('enrollProgressRing');
-    const enrollFeedback = document.getElementById('enrollFeedback');
-    const sharpnessBadge = document.getElementById('sharpnessBadge');
-    const lightingBadge = document.getElementById('lightingBadge');
-    const startEnrollCaptureBtn = document.getElementById('startEnrollCaptureBtn');
-    const reEnrollBtn = document.getElementById('reEnrollBtn');
-
-    const RING_CIRCUMFERENCE = 163.36;
-
-    function updateRingProgress(captured, target) {
-        const pct = Math.min(100, Math.round((captured / target) * 100));
-        enrollProgressBar.style.width = `${pct}%`;
-        enrollProgressBar.textContent = `${pct}%`;
-        enrollProgressLabel.textContent = `Captured ${captured} / ${target} quality frames`;
-        if (enrollProgressRing) {
-            const offset = RING_CIRCUMFERENCE - (pct / 100) * RING_CIRCUMFERENCE;
-            enrollProgressRing.style.strokeDashoffset = String(offset);
-        }
-    }
-
-    async function initEnrollmentStep() {
-        updateRingProgress(0, 20);
-        if (sharpnessBadge) {
-            sharpnessBadge.className = 'badge badge-outline';
-            sharpnessBadge.textContent = 'Sharpness: Ready';
-        }
-        if (lightingBadge) {
-            lightingBadge.className = 'badge badge-outline';
-            lightingBadge.textContent = 'Lighting: Ready';
-        }
-        await startCamera(enrollVideo);
-    }
-
-    startEnrollCaptureBtn.addEventListener('click', () => {
-        startEnrollCaptureBtn.disabled = true;
-        startEnrollCaptureBtn.innerHTML = ICONS.spinner + '<span>Scanning Eyes (Hold Still)...</span>';
-        enrollInterval = setInterval(sendEnrollFrame, 350);
-    });
-
-    async function sendEnrollFrame() {
-        const frameB64 = captureVideoFrameBase64(enrollVideo, enrollCanvas);
-        if (!frameB64) return;
-
-        try {
-            const res = await fetch('/api/receiver/eye-train-frame', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ frame: frameB64 })
-            });
-
-            const data = await window.parseJsonResponse(res);
-
-            if (data.quality_error) {
-                const msg = data.message || 'Low quality frame';
-                enrollFeedback.innerHTML = `${ICONS.alert}<span>${escapeHtml(msg)}</span>`;
-                if (sharpnessBadge) {
-                    const blurry = msg.toLowerCase().includes('blur');
-                    sharpnessBadge.className = blurry ? 'badge badge-warning' : 'badge badge-success';
-                    sharpnessBadge.textContent = blurry ? 'Sharpness: Too Blurry' : 'Sharpness: OK';
-                }
-                if (lightingBadge) {
-                    const darkOrGlare = msg.toLowerCase().includes('dark') || msg.toLowerCase().includes('overexposed');
-                    lightingBadge.className = darkOrGlare ? 'badge badge-warning' : 'badge badge-success';
-                    lightingBadge.textContent = msg.toLowerCase().includes('dark') ? 'Lighting: Too Dark' : (msg.toLowerCase().includes('overexposed') ? 'Lighting: Glare' : 'Lighting: OK');
-                }
-                return;
-            }
-
-            if (data.success) {
-                if (sharpnessBadge) {
-                    sharpnessBadge.className = 'badge badge-success';
-                    sharpnessBadge.textContent = 'Sharpness: Good';
-                }
-                if (lightingBadge) {
-                    lightingBadge.className = 'badge badge-success';
-                    lightingBadge.textContent = 'Lighting: Good';
-                }
-
-                updateRingProgress(data.captured, data.target);
-                enrollFeedback.innerHTML = `${ICONS.check}<span>${escapeHtml(data.message)}</span>`;
-
-                if (data.captured >= data.target) {
-                    clearInterval(enrollInterval);
-                    finalizeEnrollment();
-                }
-            }
-        } catch (err) {
-            enrollFeedback.innerHTML = `${ICONS.alert}<span>Frame upload error: ${escapeHtml(err.message)}</span>`;
-        }
-    }
-
-    async function finalizeEnrollment() {
-        enrollFeedback.innerHTML = `${ICONS.spinner}<span>Encrypting Biometric Template...</span>`;
-        try {
-            const res = await fetch('/api/receiver/eye-enroll-complete', { method: 'POST' });
-            const data = await window.parseJsonResponse(res);
-            if (data.success) {
-                showAlert('Biometric eye template enrolled and encrypted at rest.', 'success');
-                stopCamera();
-                setTimeout(() => {
-                    setStep(5);
-                    initVerificationStep();
-                }, 900);
-            } else {
-                showAlert(`Enrollment error: ${data.error}`);
-                startEnrollCaptureBtn.disabled = false;
-                startEnrollCaptureBtn.innerHTML = ICONS.camera + '<span>Start Eye Scan Capture</span>';
-            }
-        } catch (err) {
-            showAlert(`Enrollment failed: ${err.message}`);
-            startEnrollCaptureBtn.disabled = false;
-            startEnrollCaptureBtn.innerHTML = ICONS.camera + '<span>Start Eye Scan Capture</span>';
-        }
-    }
-
-    reEnrollBtn.addEventListener('click', async () => {
-        clearInterval(enrollInterval);
-        await fetch('/api/receiver/eye-re-enroll', { method: 'POST' });
-        await initEnrollmentStep();
-        startEnrollCaptureBtn.disabled = false;
-        startEnrollCaptureBtn.innerHTML = ICONS.camera + '<span>Start Eye Scan Capture</span>';
-        showAlert('Enrollment buffer reset. Ready to capture again.', 'info');
-    });
-
-    // ==========================================
-    // STEP 5: Live Eye Verification
+    // STEP 4: Live Eye Verification Only
     // ==========================================
     const verifyVideo = document.getElementById('verifyVideo');
     const verifyCanvas = document.getElementById('verifyCanvas');
@@ -586,10 +461,14 @@ document.addEventListener('DOMContentLoaded', () => {
         await startCamera(verifyVideo);
         simScoreLabel.textContent = '0.00%';
         simMeterBar.style.width = '0%';
-        verifyFeedback.innerHTML = `${ICONS.info}<span>Look into camera and blink naturally when prompted.</span>`;
+        verifyFeedback.textContent = 'Click Start Live Eye Verification and blink naturally when prompted.';
     }
 
-    startVerifyBtn.addEventListener('click', () => {
+    startVerifyBtn.addEventListener('click', async () => {
+        if (!activeStream) {
+            const ok = await startCamera(verifyVideo);
+            if (!ok) return;
+        }
         startVerifyBtn.disabled = true;
         startVerifyBtn.innerHTML = ICONS.spinner + '<span>Verifying Biometrics...</span>';
         verifyInterval = setInterval(sendVerifyFrame, 400);
@@ -598,27 +477,23 @@ document.addEventListener('DOMContentLoaded', () => {
     async function sendVerifyFrame() {
         const frameB64 = captureVideoFrameBase64(verifyVideo, verifyCanvas);
         if (!frameB64) return;
-
         try {
             const res = await fetch('/api/receiver/eye-verify-frame', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify({ frame: frameB64 })
             });
-
             const data = await window.parseJsonResponse(res);
 
             if (data.liveness_pending) {
                 livenessPrompt.innerHTML = `<strong>Blink Now:</strong> ${escapeHtml(data.prompt)}`;
-                verifyFeedback.innerHTML = `${ICONS.info}<span>${escapeHtml(data.prompt)}</span>`;
+                verifyFeedback.textContent = data.prompt;
                 return;
             }
-
             if (data.quality_error) {
-                verifyFeedback.innerHTML = `${ICONS.alert}<span>${escapeHtml(data.message)}</span>`;
+                verifyFeedback.textContent = data.message;
                 return;
             }
-
             if (data.similarity !== undefined) {
                 const simPct = Math.round(data.similarity * 100);
                 simScoreLabel.textContent = `${simPct}%`;
@@ -627,67 +502,118 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (data.success && data.match) {
                 clearInterval(verifyInterval);
-                livenessPrompt.innerHTML = `<strong>Liveness Verified:</strong> Match confirmed`;
-                verifyFeedback.innerHTML = `${ICONS.check}<span>${escapeHtml(data.message)}</span>`;
-                showAlert('Biometric match confirmed. Unlocking confidential file.', 'success');
-                stopCamera();
+                verifyInterval = null;
+                livenessPrompt.innerHTML = '<strong>Liveness Verified:</strong> Identity confirmed';
+                verifyFeedback.textContent = data.message;
+                showAlert('Biometric match confirmed. Decrypting file...', 'success');
+                await stopCamera();
                 setTimeout(() => {
-                    setStep(6);
+                    setStep(5);
                     loadDecryptedData();
-                }, 1000);
+                }, 800);
             } else {
                 if (data.attempts_left !== undefined) {
                     eyeAttemptsLabel.textContent = `Verification Attempts Left: ${data.attempts_left}`;
                 }
                 if (data.locked || res.status === 423) {
                     clearInterval(verifyInterval);
-                    verifyFeedback.innerHTML = `${ICONS.lock}<span>Maximum attempts exceeded. Transfer locked for 15 minutes.</span>`;
+                    verifyInterval = null;
                     showLockoutScreen(data.message || '3 failed eye verification attempts exceeded. Locked for 15 minutes.');
                 } else {
-                    verifyFeedback.innerHTML = `${ICONS.alert}<span>${escapeHtml(data.message)}</span>`;
+                    verifyFeedback.textContent = data.message || 'Verification failed.';
                     startVerifyBtn.disabled = false;
-                    startVerifyBtn.innerHTML = ICONS.eye + '<span>Retry Live Eye Verification</span>';
+                    startVerifyBtn.textContent = 'Retry Live Eye Verification';
                     clearInterval(verifyInterval);
+                    verifyInterval = null;
                 }
             }
         } catch (err) {
-            verifyFeedback.innerHTML = `${ICONS.alert}<span>Verification error: ${escapeHtml(err.message)}</span>`;
+            verifyFeedback.textContent = `Verification error: ${err.message}`;
         }
     }
 
     // ==========================================
-    // STEP 6: Decrypted Data View & Download
+    // STEP 5: Safe Preview & Attachment Download
     // ==========================================
     const decFileName = document.getElementById('decFileName');
+    const decMimeLabel = document.getElementById('decMimeLabel');
+    const decSizeLabel = document.getElementById('decSizeLabel');
     const decTimeLabel = document.getElementById('decTimeLabel');
-    const decRecordCount = document.getElementById('decRecordCount');
-    const tableHead = document.getElementById('tableHead');
-    const tableBody = document.getElementById('tableBody');
     const downloadDecryptedBtn = document.getElementById('downloadDecryptedBtn');
+    const previewContainer = document.getElementById('previewContainer');
 
     async function loadDecryptedData() {
         try {
             const res = await fetch('/api/receiver/view-data');
             const data = await window.parseJsonResponse(res);
-
             if (!data.success) {
                 showAlert(`Decryption error: ${data.error}`);
                 return;
             }
 
             decFileName.textContent = data.filename;
+            decMimeLabel.textContent = data.mime_type;
+            decSizeLabel.textContent = `${data.size_kb} KB`;
             decTimeLabel.textContent = `${data.dec_time_ms} ms (${data.cipher}-CBC)`;
-            if (decRecordCount) decRecordCount.textContent = `${data.total_rows} records`;
-            downloadDecryptedBtn.href = data.download_excel_url;
+            downloadDecryptedBtn.href = data.download_url;
+            downloadDecryptedBtn.download = data.filename;
 
-            tableHead.innerHTML = `<tr>${data.columns.map(col => `<th>${escapeHtml(col)}</th>`).join('')}</tr>`;
-            tableBody.innerHTML = data.rows.map(row => {
-                return `<tr>${data.columns.map(col => `<td>${escapeHtml(row[col])}</td>`).join('')}</tr>`;
-            }).join('');
+            previewContainer.innerHTML = '';
 
-            showAlert(`File successfully decrypted in memory. ${data.total_rows} records loaded.`, 'success');
+            if (data.preview_mode === 'image' && data.preview_url) {
+                const img = document.createElement('img');
+                img.src = data.preview_url;
+                img.alt = data.filename;
+                img.className = 'preview-image';
+                previewContainer.appendChild(img);
+            } else if (data.preview_mode === 'pdf' && data.preview_url) {
+                const frame = document.createElement('iframe');
+                frame.src = data.preview_url;
+                frame.title = data.filename;
+                frame.className = 'preview-pdf';
+                previewContainer.appendChild(frame);
+            } else if (data.preview_mode === 'text') {
+                const pre = document.createElement('pre');
+                pre.className = 'preview-text-box';
+                pre.textContent = data.text_content || '';
+                previewContainer.appendChild(pre);
+            } else if (data.preview_mode === 'table' && Array.isArray(data.columns)) {
+                const wrap = document.createElement('div');
+                wrap.className = 'table-container';
+                wrap.setAttribute('tabindex', '0');
+                const table = document.createElement('table');
+                table.className = 'data-table';
+                const thead = document.createElement('thead');
+                const headRow = document.createElement('tr');
+                data.columns.forEach(c => {
+                    const th = document.createElement('th');
+                    th.textContent = c;
+                    headRow.appendChild(th);
+                });
+                thead.appendChild(headRow);
+                const tbody = document.createElement('tbody');
+                (data.rows || []).forEach(r => {
+                    const tr = document.createElement('tr');
+                    data.columns.forEach(c => {
+                        const td = document.createElement('td');
+                        td.textContent = r[c] === undefined || r[c] === null ? '' : String(r[c]);
+                        tr.appendChild(td);
+                    });
+                    tbody.appendChild(tr);
+                });
+                table.append(thead, tbody);
+                wrap.appendChild(table);
+                previewContainer.appendChild(wrap);
+            } else {
+                const box = document.createElement('div');
+                box.className = 'security-notice info-notice';
+                box.textContent = 'Inline preview is disabled for this file type (including HTML/SVG and binary archives) for security. Use the Download File button above to save the verified decrypted file.';
+                previewContainer.appendChild(box);
+            }
+
+            showAlert(`File decrypted in memory and verified (${data.filename}).`, 'success');
         } catch (err) {
-            showAlert(`Failed to load decrypted data: ${err.message}`);
+            showAlert(`Failed to load decrypted file: ${err.message}`);
         }
     }
 });

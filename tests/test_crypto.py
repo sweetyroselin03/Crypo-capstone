@@ -94,6 +94,13 @@ class TestCryptoCore(unittest.TestCase):
             KeyWrapper.unwrap_keys(qr_blob, "AttackerWrongPassword")
         self.assertIn("incorrect password", str(ctx.exception).lower())
 
+        # Recipient-bound token fails when another recipient attempts to unwrap
+        bound_blob = KeyWrapper.wrap_keys("AES", raw_key, raw_iv, password, transfer_id, recipient_id=101)
+        ok_unwrapped = KeyWrapper.unwrap_keys(bound_blob, password, expected_recipient_id=101)
+        self.assertEqual(ok_unwrapped["recipient_id"], 101)
+        with self.assertRaises(ValueError):
+            KeyWrapper.unwrap_keys(bound_blob, password, expected_recipient_id=202)
+
     def test_crypto_performance_comparison(self):
         # 100 KB payload for benchmark
         payload = b"X" * (100 * 1024)

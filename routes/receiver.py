@@ -1,197 +1,559 @@
 import os
 import io
+import json
 import time
-import uuid
 import base64
+from datetime import datetime, timezone
 import cv2
 import numpy as np
 import pandas as pd
-from flask import Blueprint, request, render_template, jsonify, session, send_file, current_app
-from database import SessionLocal, Transfer, BiometricTemplate, log_audit, get_client_ip
+from flask import (
+    Blueprint,
+    request,
+    render_template,
+    jsonify,
+    session,
+    send_file,
+    current_app,
+    redirect,
+    url_for,
+    flash,
+    g,
+)
+from database import SessionLocal, User, Transfer, BiometricTemplate, log_audit, get_client_ip
+from auth import role_required, verify_user_password
 from state_machine import ReceiverStateMachine, ReceiverState, StateMachineError
 from crypto.aes import AESCipher
 from crypto.blowfish import BlowfishCipher
 from crypto.keywrap import KeyWrapper
+from crypto.package import unpack_file_payload, get_preview_mode, INLINE_IMAGE_MIMES
 from biometric.detect import EyeDetector, QualityError
 from biometric.liveness import LivenessTracker
 from biometric.features import BiometricFeatureExtractor
 from biometric.matcher import BiometricMatcher
 
-receiver_bp = Blueprint('receiver', __name__)
+receiver_bp = Blueprint("receiver", __name__)
 
 eye_detector = EyeDetector()
 liveness_trackers: dict[str, LivenessTracker] = {}
-enrollment_buffers: dict[str, list[np.ndarray]] = {}
+enrollment_buffers: dict[int, list[np.ndarray]] = {}
+enroll_liveness_trackers: dict[int, LivenessTracker] = {}
+profile_verify_trackers: dict[int, LivenessTracker] = {}
+
 MAX_QR_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+ENROLL_TARGET_FRAMES = 20
+ENROLL_MIN_FRAMES = 15
 
 
-def _get_bio_session_id() -> str:
-    bio_sid = session.get('bio_session_id')
-    if not bio_sid:
-        bio_sid = uuid.uuid4().hex
-        session['bio_session_id'] = bio_sid
-    return bio_sid
+def get_liveness_tracker(key: str) -> LivenessTracker:
+    if key not in liveness_trackers:
+        liveness_trackers[key] = LivenessTracker()
+    return liveness_trackers[key]
 
 
-def _get_tracker_key(transfer_id: str) -> str:
-    return f"{_get_bio_session_id()}:{transfer_id}"
+def get_enroll_liveness_tracker(user_id: int) -> LivenessTracker:
+    if user_id not in enroll_liveness_trackers:
+        enroll_liveness_trackers[user_id] = LivenessTracker()
+    return enroll_liveness_trackers[user_id]
 
 
-def get_liveness_tracker(session_id: str) -> LivenessTracker:
-    if session_id not in liveness_trackers:
-        liveness_trackers[session_id] = LivenessTracker()
-    return liveness_trackers[session_id]
+def get_profile_verify_tracker(user_id: int) -> LivenessTracker:
+    if user_id not in profile_verify_trackers:
+        profile_verify_trackers[user_id] = LivenessTracker()
+    return profile_verify_trackers[user_id]
 
 
 def decode_base64_image(b64_string: str) -> np.ndarray:
-    if ',' in b64_string:
-        b64_string = b64_string.split(',')[1]
+    if "," in b64_string:
+        b64_string = b64_string.split(",")[1]
     img_bytes = base64.b64decode(b64_string)
     nparr = np.frombuffer(img_bytes, np.uint8)
     img_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
     return img_bgr
 
 
-@receiver_bp.route('/receiver', methods=['GET'])
-def receiver_page():
-    old_tid = ReceiverStateMachine.get_current_transfer_id()
-    old_sid = session.get('bio_session_id')
-    if old_tid and old_sid:
-        key = f"{old_sid}:{old_tid}"
-        enrollment_buffers.pop(key, None)
-        liveness_trackers.pop(key, None)
-    ReceiverStateMachine.reset()
-    session.pop('bio_session_id', None)
-    return render_template('receiver.html')
+def _ensure_receiver_enrolled_page():
+    if not g.is_biometric_enrolled:
+        flash("Please complete one-time eye enrollment before opening encrypted files.", "warning")
+        return redirect(url_for("receiver.enroll_page"))
+    return None
 
 
-@receiver_bp.route('/api/receiver/state', methods=['GET'])
-def get_state():
-    return jsonify({
-        "current_state": ReceiverStateMachine.get_current_state().value,
-        "transfer_id": ReceiverStateMachine.get_current_transfer_id()
-    })
+def _ensure_receiver_enrolled_api():
+    if not g.is_biometric_enrolled:
+        return jsonify({
+            "success": False,
+            "unenrolled": True,
+            "error": "Biometric eye enrollment is required before opening transfers.",
+        }), 403
+    return None
 
 
-# ==========================================
-# STEP 1: QR Scan (Camera or Upload)
-# ==========================================
-@receiver_bp.route('/api/receiver/qr-scan', methods=['POST'])
-def qr_scan():
+def _open_transfer_for_user(transfer_id: str, expected_qr_payload: str = None):
     """
-    Step 1: Scans and decodes QR payload.
-    Validates transfer existence and transitions to QR_OK.
+    Validates transfer ownership, active lockouts, and optional QR binding,
+    then sets session keys (never unwrapped yet) and transitions to TRANSFER_SELECTED.
     """
-    data = request.get_json(silent=True) or {}
-    qr_payload_text = data.get('qr_payload', '').strip()
-
-    # Support QR image upload as multipart or base64
-    if not qr_payload_text and 'qr_image' in request.files:
-        file = request.files['qr_image']
-        img_bytes = file.read()
-        if len(img_bytes) > MAX_QR_IMAGE_BYTES:
-            return jsonify({"success": False, "error": "QR image exceeds 10 MB size limit."}), 400
-        nparr = np.frombuffer(img_bytes, np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        if img is not None:
-            detector = cv2.QRCodeDetector()
-            decoded_text, _, _ = detector.detectAndDecode(img)
-            if decoded_text:
-                qr_payload_text = decoded_text
-
-    if not qr_payload_text and data.get('qr_image_b64'):
-        img = decode_base64_image(data.get('qr_image_b64'))
-        if img is not None:
-            detector = cv2.QRCodeDetector()
-            decoded_text, _, _ = detector.detectAndDecode(img)
-            if decoded_text:
-                qr_payload_text = decoded_text
-
-    if not qr_payload_text:
-        return jsonify({"success": False, "error": "No QR payload detected or provided."}), 400
-
-    # Parse envelope metadata (transfer_id)
-    try:
-        rem = len(qr_payload_text) % 4
-        padded_b64 = qr_payload_text + ("=" * (4 - rem) if rem else "")
-        raw_json = base64.urlsafe_b64decode(padded_b64.encode('utf-8')).decode('utf-8')
-        import json
-        envelope = json.loads(raw_json)
-        transfer_id = envelope.get("tid")
-    except Exception:
-        return jsonify({"success": False, "error": "Invalid QR code envelope format."}), 400
-
+    uid = g.current_user.id
     db = SessionLocal()
     try:
         transfer = db.query(Transfer).filter(Transfer.id == transfer_id).first()
         if not transfer:
-            return jsonify({"success": False, "error": "Transfer record not found for this QR code."}), 404
+            return jsonify({"success": False, "error": "Transfer record not found."}), 404
 
-        if qr_payload_text.rstrip('=') != transfer.qr_payload.rstrip('='):
+        if transfer.recipient_id != uid:
+            log_audit(
+                step="TRANSFER_SELECT",
+                status="UNAUTHORIZED",
+                details=f"Blocked user #{uid} trying to select transfer {transfer_id}",
+                transfer_id=transfer_id,
+                user_id=uid,
+                ip_address=get_client_ip(),
+            )
+            return jsonify({"success": False, "error": "Forbidden: This transfer is not addressed to your account."}), 403
+
+        if expected_qr_payload is not None and expected_qr_payload.rstrip("=") != transfer.qr_payload.rstrip("="):
             log_audit(
                 step="QR_SCAN",
                 status="FAILURE",
                 details=f"Rejected tampered or mismatched QR token for transfer {transfer_id}",
                 transfer_id=transfer_id,
-                ip_address=get_client_ip()
+                user_id=uid,
+                ip_address=get_client_ip(),
             )
             return jsonify({"success": False, "error": "Tampered or invalid QR payload for this transfer."}), 400
 
-        # Check for active lockout
         now = time.time()
         if transfer.password_locked_until and transfer.password_locked_until > now:
             mins = int((transfer.password_locked_until - now) / 60) + 1
             return jsonify({"success": False, "error": f"Transfer is locked. Try again in {mins} minutes."}), 423
-
         if transfer.eye_locked_until and transfer.eye_locked_until > now:
             mins = int((transfer.eye_locked_until - now) / 60) + 1
             return jsonify({"success": False, "error": f"Biometric verification locked. Try again in {mins} minutes."}), 423
 
-        # Transition state & initialize per-session biometric buffers
-        session['qr_payload'] = qr_payload_text
-        session['bio_session_id'] = uuid.uuid4().hex
-        tracker_key = _get_tracker_key(transfer_id)
-        enrollment_buffers[tracker_key] = []
-        liveness_trackers.pop(tracker_key, None)
-        ReceiverStateMachine.transition_to(ReceiverState.QR_OK, transfer_id)
-
-        log_audit(
-            step="QR_SCAN",
-            status="SUCCESS",
-            details=f"QR code scanned successfully for transfer {transfer_id}",
-            transfer_id=transfer_id,
-            ip_address=get_client_ip()
-        )
+        session["qr_payload"] = transfer.qr_payload
+        ReceiverStateMachine.transition_to(ReceiverState.TRANSFER_SELECTED, user_id=uid, transfer_id=transfer_id)
+        liveness_trackers.pop(f"{uid}:{transfer_id}", None)
 
         return jsonify({
             "success": True,
             "transfer_id": transfer_id,
-            "filename": transfer.original_filename,
             "cipher": transfer.cipher_type,
-            "next_step": ReceiverState.PASSWORD_OK.value
+            "size_kb": round((transfer.file_size_bytes or 0) / 1024.0, 2),
+            "next_step": ReceiverState.PASSWORD_OK.value,
         })
     finally:
         db.close()
 
 
 # ==========================================
-# STEP 2: Password Verification & Key Unwrap
+# RECEIVER INBOX & ONE-TIME ENROLLMENT PAGES
 # ==========================================
-@receiver_bp.route('/api/receiver/verify-password', methods=['POST'])
-def verify_password():
-    """
-    Step 2: Requires QR_OK state.
-    Verifies transfer password and securely unwraps AES/Blowfish keys.
-    """
+@receiver_bp.route("/receiver/inbox", methods=["GET"])
+@role_required("receiver")
+def inbox_page():
+    db = SessionLocal()
     try:
-        ReceiverStateMachine.require_step(ReceiverState.PASSWORD_OK)
+        rows = (
+            db.query(Transfer, User)
+            .join(User, Transfer.sender_id == User.id)
+            .filter(Transfer.recipient_id == g.current_user.id)
+            .order_by(Transfer.created_at.desc())
+            .limit(100)
+            .all()
+        )
+        inbox_items = []
+        now = time.time()
+        for tr, sender in rows:
+            is_locked = bool(
+                (tr.password_locked_until and tr.password_locked_until > now)
+                or (tr.eye_locked_until and tr.eye_locked_until > now)
+            )
+            inbox_items.append({
+                "id": tr.id,
+                "sender_username": sender.username,
+                "sender_email": sender.email,
+                "cipher_type": tr.cipher_type,
+                "size_kb": round((tr.file_size_bytes or 0) / 1024.0, 2),
+                "status": "locked" if is_locked else tr.status,
+                "created_at": tr.created_at,
+                "opened_at": tr.opened_at,
+            })
+    finally:
+        db.close()
+
+    return render_template("receiver_inbox.html", transfers=inbox_items)
+
+
+@receiver_bp.route("/receiver/enroll", methods=["GET"])
+@role_required("receiver")
+def enroll_page():
+    db = SessionLocal()
+    try:
+        tmpl = db.query(BiometricTemplate).filter(BiometricTemplate.user_id == g.current_user.id).first()
+        tmpl_info = None
+        if tmpl:
+            tmpl_info = {
+                "sample_count": tmpl.sample_count,
+                "created_at": tmpl.created_at,
+                "updated_at": tmpl.updated_at or tmpl.created_at,
+            }
+    finally:
+        db.close()
+    # Reset change-authorization gates when landing on profile page cleanly
+    session.pop("bio_change_pwd_ok", None)
+    session.pop("bio_change_eye_ok", None)
+    enrollment_buffers.pop(g.current_user.id, None)
+    enroll_liveness_trackers.pop(g.current_user.id, None)
+    profile_verify_trackers.pop(g.current_user.id, None)
+    return render_template("receiver_enroll.html", template_info=tmpl_info, target_frames=ENROLL_TARGET_FRAMES)
+
+
+@receiver_bp.route("/api/receiver/enroll/authorize-change", methods=["POST"])
+@role_required("receiver")
+def enroll_authorize_change():
+    data = request.get_json(silent=True) or {}
+    password = data.get("password") or ""
+    if not verify_user_password(password, g.current_user.password_hash):
+        log_audit(
+            step="EYE_PROFILE_REAUTH",
+            status="FAILURE",
+            details="Wrong login password while authorizing biometric template change",
+            user_id=g.current_user.id,
+            ip_address=get_client_ip(),
+        )
+        return jsonify({"success": False, "error": "Incorrect login password."}), 401
+
+    session["bio_change_pwd_ok"] = True
+    session["bio_change_eye_ok"] = False
+    tracker = get_profile_verify_tracker(g.current_user.id)
+    tracker.reset(challenge_type="BLINK")
+    return jsonify({"success": True, "message": "Password confirmed. Now verify your existing eyes with a natural blink."})
+
+
+@receiver_bp.route("/api/receiver/enroll/verify-existing-frame", methods=["POST"])
+@role_required("receiver")
+def enroll_verify_existing_frame():
+    if not session.get("bio_change_pwd_ok"):
+        return jsonify({"success": False, "error": "Enter your login password first."}), 403
+
+    data = request.get_json(silent=True) or {}
+    frame_b64 = data.get("frame")
+    if not frame_b64:
+        return jsonify({"success": False, "error": "No camera frame provided"}), 400
+
+    try:
+        img_bgr = decode_base64_image(frame_b64)
+        if img_bgr is None:
+            raise ValueError("Empty decoded image")
+    except Exception:
+        return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
+
+    try:
+        detection = eye_detector.detect_and_crop_eyes(img_bgr)
+    except QualityError as qe:
+        return jsonify({"success": False, "quality_error": True, "message": str(qe)}), 422
+    except Exception:
+        current_app.logger.exception("Biometric change verification detection failed")
+        return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
+    finally:
+        img_bgr = None
+        del img_bgr
+
+    tracker = get_profile_verify_tracker(g.current_user.id)
+    liveness = tracker.update(detection["ear"], detection["left_eye"])
+    if not liveness["liveness_passed"]:
+        return jsonify({
+            "success": False,
+            "liveness_pending": True,
+            "ear": round(detection["ear"], 3),
+            "prompt": liveness["prompt"],
+            "message": liveness["prompt"],
+        })
+
+    emb = BiometricFeatureExtractor.extract_embedding(detection["left_eye"], detection["right_eye"])
+    match_res = BiometricMatcher.verify_live_scan(user_id=g.current_user.id, query_embedding=emb, transfer_id=None)
+    if match_res["match"]:
+        session["bio_change_eye_ok"] = True
+        enrollment_buffers[g.current_user.id] = []
+        get_enroll_liveness_tracker(g.current_user.id).reset(challenge_type="BLINK")
+        return jsonify({
+            "success": True,
+            "match": True,
+            "similarity": match_res["similarity"],
+            "message": "Existing eye scan verified. You may now re-enroll or delete your template.",
+        })
+
+    return jsonify({
+        "success": False,
+        "match": False,
+        "similarity": match_res.get("similarity", 0.0),
+        "message": match_res["message"],
+    }), 401
+
+
+@receiver_bp.route("/api/receiver/enroll/delete", methods=["POST"])
+@role_required("receiver")
+def enroll_delete_template():
+    if g.is_biometric_enrolled:
+        if not (session.get("bio_change_pwd_ok") and session.get("bio_change_eye_ok")):
+            return jsonify({
+                "success": False,
+                "error": "Password and existing eye verification are required before deleting your template.",
+            }), 403
+        BiometricMatcher.delete_enrolled_template(g.current_user.id)
+    session.pop("bio_change_pwd_ok", None)
+    session.pop("bio_change_eye_ok", None)
+    enrollment_buffers.pop(g.current_user.id, None)
+    enroll_liveness_trackers.pop(g.current_user.id, None)
+    return jsonify({"success": True, "message": "Enrolled biometric template deleted."})
+
+
+@receiver_bp.route("/api/receiver/enroll/reset-buffer", methods=["POST"])
+@role_required("receiver")
+def enroll_reset_buffer():
+    uid = g.current_user.id
+    enrollment_buffers[uid] = []
+    get_enroll_liveness_tracker(uid).reset(challenge_type="BLINK")
+    return jsonify({"success": True, "message": "Enrollment capture buffer reset."})
+
+
+@receiver_bp.route("/api/receiver/enroll/frame", methods=["POST"])
+@role_required("receiver")
+def enroll_frame():
+    uid = g.current_user.id
+    if g.is_biometric_enrolled and not (session.get("bio_change_pwd_ok") and session.get("bio_change_eye_ok")):
+        return jsonify({
+            "success": False,
+            "error": "Re-enrollment requires verifying your login password and existing eye scan first.",
+        }), 403
+
+    data = request.get_json(silent=True) or {}
+    frame_b64 = data.get("frame")
+    if not frame_b64:
+        return jsonify({"success": False, "error": "No camera frame provided"}), 400
+
+    try:
+        img_bgr = decode_base64_image(frame_b64)
+        if img_bgr is None:
+            raise ValueError("Empty decoded image")
+    except Exception:
+        return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
+
+    try:
+        detection = eye_detector.detect_and_crop_eyes(img_bgr)
+    except QualityError as qe:
+        return jsonify({"success": False, "quality_error": True, "message": str(qe)}), 422
+    except Exception:
+        current_app.logger.exception("Enrollment frame detection error")
+        return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
+    finally:
+        img_bgr = None
+        del img_bgr
+
+    tracker = get_enroll_liveness_tracker(uid)
+    liveness_status = tracker.update(detection["ear"], detection["left_eye"])
+    emb = BiometricFeatureExtractor.extract_embedding(detection["left_eye"], detection["right_eye"])
+
+    buf = enrollment_buffers.setdefault(uid, [])
+    if len(buf) < ENROLL_TARGET_FRAMES:
+        buf.append(emb)
+
+    return jsonify({
+        "success": True,
+        "captured": len(buf),
+        "target": ENROLL_TARGET_FRAMES,
+        "ear": round(detection["ear"], 3),
+        "liveness_passed": bool(liveness_status["liveness_passed"]),
+        "liveness_prompt": liveness_status["prompt"],
+        "message": f"Frame {len(buf)}/{ENROLL_TARGET_FRAMES} captured! {liveness_status['prompt']}",
+    })
+
+
+@receiver_bp.route("/api/receiver/enroll/complete", methods=["POST"])
+@role_required("receiver")
+def enroll_complete():
+    uid = g.current_user.id
+    if g.is_biometric_enrolled and not (session.get("bio_change_pwd_ok") and session.get("bio_change_eye_ok")):
+        return jsonify({
+            "success": False,
+            "error": "Re-enrollment requires verifying your login password and existing eye scan first.",
+        }), 403
+
+    embeddings = enrollment_buffers.get(uid, [])
+    if len(embeddings) < ENROLL_MIN_FRAMES:
+        return jsonify({
+            "success": False,
+            "error": f"Insufficient frames ({len(embeddings)}/{ENROLL_MIN_FRAMES} required). Keep scanning.",
+        }), 400
+
+    tracker = get_enroll_liveness_tracker(uid)
+    if not tracker.is_passed:
+        return jsonify({
+            "success": False,
+            "liveness_pending": True,
+            "error": "Blink liveness check not yet completed during enrollment. Please blink naturally and continue.",
+        }), 400
+
+    centroid = BiometricMatcher.aggregate_enrollment(embeddings)
+    BiometricMatcher.save_enrolled_template(uid, centroid, sample_count=len(embeddings))
+
+    enrollment_buffers.pop(uid, None)
+    enroll_liveness_trackers.pop(uid, None)
+    profile_verify_trackers.pop(uid, None)
+    session.pop("bio_change_pwd_ok", None)
+    session.pop("bio_change_eye_ok", None)
+
+    return jsonify({
+        "success": True,
+        "samples_enrolled": len(embeddings),
+        "message": "Eye biometric profile enrolled and encrypted with AES-256-GCM!",
+        "redirect_url": url_for("receiver.inbox_page"),
+    })
+
+
+# ==========================================
+# RECEIVER OPEN-FILE FLOW (5 STRICT STEPS)
+# ==========================================
+@receiver_bp.route("/receiver", methods=["GET"])
+@role_required("receiver")
+def receiver_page():
+    gate = _ensure_receiver_enrolled_page()
+    if gate is not None:
+        return gate
+
+    ReceiverStateMachine.reset()
+    selected_transfer = None
+    tid_arg = (request.args.get("transfer_id") or "").strip()
+    if tid_arg:
+        db = SessionLocal()
+        try:
+            tr = db.query(Transfer).filter(Transfer.id == tid_arg).first()
+            if not tr:
+                flash("Transfer record not found.", "danger")
+                return redirect(url_for("receiver.inbox_page"))
+            if tr.recipient_id != g.current_user.id:
+                log_audit(
+                    step="TRANSFER_SELECT",
+                    status="UNAUTHORIZED",
+                    details=f"Blocked user #{g.current_user.id} opening /receiver?transfer_id={tid_arg}",
+                    transfer_id=tid_arg,
+                    user_id=g.current_user.id,
+                    ip_address=get_client_ip(),
+                )
+                return render_template("403.html", error_message="Forbidden: This transfer belongs to another receiver."), 403
+            selected_transfer = {
+                "id": tr.id,
+                "cipher_type": tr.cipher_type,
+                "size_kb": round((tr.file_size_bytes or 0) / 1024.0, 2),
+            }
+        finally:
+            db.close()
+
+    return render_template("receiver.html", selected_transfer=selected_transfer)
+
+
+@receiver_bp.route("/api/receiver/state", methods=["GET"])
+@role_required("receiver")
+def get_state():
+    return jsonify({
+        "current_state": ReceiverStateMachine.get_current_state().value,
+        "transfer_id": ReceiverStateMachine.get_current_transfer_id(),
+    })
+
+
+# Step 1a: Select transfer from inbox
+@receiver_bp.route("/api/receiver/select-transfer", methods=["POST"])
+@role_required("receiver")
+def select_transfer():
+    gate = _ensure_receiver_enrolled_api()
+    if gate is not None:
+        return gate
+
+    data = request.get_json(silent=True) or {}
+    tid = (data.get("transfer_id") or "").strip()
+    if not tid:
+        return jsonify({"success": False, "error": "transfer_id is required."}), 400
+    return _open_transfer_for_user(tid)
+
+
+# Step 1b: Scan QR (camera, upload, or wrapped token)
+@receiver_bp.route("/api/receiver/qr-scan", methods=["POST"])
+@role_required("receiver")
+def qr_scan():
+    gate = _ensure_receiver_enrolled_api()
+    if gate is not None:
+        return gate
+
+    data = request.get_json(silent=True) or {}
+    qr_payload_text = (data.get("qr_payload") or "").strip()
+
+    if not qr_payload_text and "qr_image" in request.files:
+        file = request.files["qr_image"]
+        img_bytes = file.read(MAX_QR_IMAGE_BYTES + 1)
+        if len(img_bytes) > MAX_QR_IMAGE_BYTES:
+            return jsonify({"success": False, "error": "QR image exceeds 10 MB size limit."}), 400
+        nparr = np.frombuffer(img_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is not None:
+            decoded_text, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
+            if decoded_text:
+                qr_payload_text = decoded_text
+
+    if not qr_payload_text and data.get("qr_image_b64"):
+        img = decode_base64_image(data.get("qr_image_b64"))
+        if img is not None:
+            decoded_text, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
+            if decoded_text:
+                qr_payload_text = decoded_text
+
+    if not qr_payload_text:
+        return jsonify({"success": False, "error": "No QR payload detected or provided."}), 400
+
+    try:
+        rem = len(qr_payload_text) % 4
+        padded_b64 = qr_payload_text + ("=" * (4 - rem) if rem else "")
+        raw_json = base64.urlsafe_b64decode(padded_b64.encode("utf-8")).decode("utf-8")
+        envelope = json.loads(raw_json)
+        transfer_id = envelope.get("tid")
+        envelope_rid = envelope.get("rid")
+    except Exception:
+        return jsonify({"success": False, "error": "Invalid QR code envelope format."}), 400
+
+    if not transfer_id:
+        return jsonify({"success": False, "error": "QR envelope missing transfer ID."}), 400
+
+    if envelope_rid is not None and envelope_rid != g.current_user.id:
+        log_audit(
+            step="QR_SCAN",
+            status="UNAUTHORIZED",
+            details=f"Rejected QR token addressed to user #{envelope_rid} scanned by user #{g.current_user.id}",
+            transfer_id=transfer_id,
+            user_id=g.current_user.id,
+            ip_address=get_client_ip(),
+        )
+        return jsonify({"success": False, "error": "Forbidden: This QR token belongs to another receiver."}), 403
+
+    return _open_transfer_for_user(transfer_id, expected_qr_payload=qr_payload_text)
+
+
+# Step 2: Transfer password verification & key unwrap
+@receiver_bp.route("/api/receiver/verify-password", methods=["POST"])
+@role_required("receiver")
+def verify_password():
+    gate = _ensure_receiver_enrolled_api()
+    if gate is not None:
+        return gate
+
+    uid = g.current_user.id
+    try:
+        ReceiverStateMachine.require_step(ReceiverState.PASSWORD_OK, user_id=uid)
     except StateMachineError as sme:
         return jsonify({"success": False, "error": sme.message}), sme.status_code
 
     transfer_id = ReceiverStateMachine.get_current_transfer_id()
     data = request.get_json(silent=True) or {}
-    password = data.get('password', '').strip()
-
+    password = (data.get("password") or "").strip()
     if not password:
         return jsonify({"success": False, "error": "Password cannot be empty"}), 400
 
@@ -200,28 +562,31 @@ def verify_password():
         transfer = db.query(Transfer).filter(Transfer.id == transfer_id).first()
         if not transfer:
             return jsonify({"success": False, "error": "Transfer not found"}), 404
+        if transfer.recipient_id != uid:
+            return jsonify({"success": False, "error": "Forbidden"}), 403
 
-        # Rate-limiting password check (5 attempts -> 15 min lock)
         now = time.time()
         if transfer.password_locked_until and transfer.password_locked_until > now:
             mins = int((transfer.password_locked_until - now) / 60) + 1
             return jsonify({"success": False, "error": f"Password attempts exceeded. Locked for {mins} min."}), 423
 
-        qr_payload = session.get('qr_payload') or transfer.qr_payload
+        qr_payload = session.get("qr_payload") or transfer.qr_payload
         try:
-            unwrapped = KeyWrapper.unwrap_keys(qr_payload, password)
+            unwrapped = KeyWrapper.unwrap_keys(qr_payload, password, expected_recipient_id=uid)
         except ValueError:
             transfer.failed_password_attempts = (transfer.failed_password_attempts or 0) + 1
             remaining = max(0, 5 - transfer.failed_password_attempts)
             if transfer.failed_password_attempts >= 5:
-                transfer.password_locked_until = now + 900.0  # 15 minutes
+                transfer.password_locked_until = now + 900.0
+                transfer.status = "locked"
                 db.commit()
                 log_audit(
                     step="PASSWORD",
                     status="LOCKED",
                     details=f"Transfer {transfer_id} locked after 5 failed password attempts",
                     transfer_id=transfer_id,
-                    ip_address=get_client_ip()
+                    user_id=uid,
+                    ip_address=get_client_ip(),
                 )
                 return jsonify({"success": False, "error": "5 failed attempts. Transfer locked for 15 minutes."}), 423
 
@@ -229,75 +594,75 @@ def verify_password():
             log_audit(
                 step="PASSWORD",
                 status="FAILURE",
-                details=f"Incorrect password attempt for {transfer_id} ({remaining} remaining)",
+                details=f"Incorrect transfer password attempt for {transfer_id} ({remaining} remaining)",
                 transfer_id=transfer_id,
-                ip_address=get_client_ip()
+                user_id=uid,
+                ip_address=get_client_ip(),
             )
             return jsonify({"success": False, "error": f"Incorrect password. {remaining} attempt(s) remaining."}), 401
 
-        # Correct password! Reset failed counter
         transfer.failed_password_attempts = 0
         db.commit()
 
-        # Cache unwrapped keys in server-side session
-        session['unwrapped_key'] = base64.b64encode(unwrapped["raw_key"]).decode('utf-8')
-        session['unwrapped_iv'] = base64.b64encode(unwrapped["raw_iv"]).decode('utf-8')
-        session['unwrapped_cipher'] = unwrapped["cipher"]
+        session["unwrapped_key"] = base64.b64encode(unwrapped["raw_key"]).decode("utf-8")
+        session["unwrapped_iv"] = base64.b64encode(unwrapped["raw_iv"]).decode("utf-8")
+        session["unwrapped_cipher"] = unwrapped["cipher"]
 
-        ReceiverStateMachine.transition_to(ReceiverState.PASSWORD_OK, transfer_id)
-
+        ReceiverStateMachine.transition_to(ReceiverState.PASSWORD_OK, user_id=uid, transfer_id=transfer_id)
         log_audit(
             step="PASSWORD",
             status="SUCCESS",
-            details=f"Password verified and keys unwrapped for {transfer_id}",
+            details=f"Transfer password verified and keys unwrapped for {transfer_id}",
             transfer_id=transfer_id,
-            ip_address=get_client_ip()
+            user_id=uid,
+            ip_address=get_client_ip(),
         )
-
         return jsonify({
             "success": True,
             "message": "Password verified! Key successfully unwrapped.",
-            "next_step": ReceiverState.KEY_SHOWN.value
+            "next_step": ReceiverState.KEY_SHOWN.value,
         })
     finally:
         db.close()
 
 
-# ==========================================
-# STEP 3: Secret Key Reveal (Auto-hides in 30s)
-# ==========================================
-@receiver_bp.route('/api/receiver/secret-key', methods=['GET'])
+# Step 3: Secret key reveal (30s auto-hide, never logged)
+@receiver_bp.route("/api/receiver/secret-key", methods=["GET"])
+@role_required("receiver")
 def get_secret_key():
-    """
-    Step 3: Requires PASSWORD_OK state.
-    Returns key + IV. Never logged to disk or audit logs!
-    Transitions to KEY_SHOWN.
-    """
+    gate = _ensure_receiver_enrolled_api()
+    if gate is not None:
+        return gate
+
+    uid = g.current_user.id
     try:
-        ReceiverStateMachine.require_step(ReceiverState.KEY_SHOWN)
+        ReceiverStateMachine.require_step(ReceiverState.KEY_SHOWN, user_id=uid)
     except StateMachineError as sme:
         return jsonify({"success": False, "error": sme.message}), sme.status_code
 
     transfer_id = ReceiverStateMachine.get_current_transfer_id()
-    key_b64 = session.get('unwrapped_key')
-    iv_b64 = session.get('unwrapped_iv')
-    cipher = session.get('unwrapped_cipher', 'AES')
+    key_b64 = session.get("unwrapped_key")
+    iv_b64 = session.get("unwrapped_iv")
+    cipher = session.get("unwrapped_cipher", "AES")
 
     if not key_b64 or not iv_b64:
         return jsonify({"success": False, "error": "Unwrapped key session expired. Re-authenticate."}), 403
 
-    ReceiverStateMachine.transition_to(ReceiverState.KEY_SHOWN, transfer_id)
+    ReceiverStateMachine.transition_to(ReceiverState.KEY_SHOWN, user_id=uid, transfer_id=transfer_id)
+    raw_key = base64.b64decode(key_b64.encode("utf-8"))
+    raw_iv = base64.b64decode(iv_b64.encode("utf-8"))
 
-    raw_key = base64.b64decode(key_b64.encode('utf-8'))
-    raw_iv = base64.b64decode(iv_b64.encode('utf-8'))
+    # Initialize fresh blink tracker for Step 4 eye verification
+    tracker = get_liveness_tracker(f"{uid}:{transfer_id}")
+    tracker.reset(challenge_type="BLINK")
 
-    # Crucial security: Audit log records ONLY the event, NEVER raw key or IV bytes
     log_audit(
         step="KEY_REVEAL",
         status="SUCCESS",
         details="Secret key revealed on screen (auto-masked, 30s timer)",
         transfer_id=transfer_id,
-        ip_address=get_client_ip()
+        user_id=uid,
+        ip_address=get_client_ip(),
     )
 
     return jsonify({
@@ -308,152 +673,27 @@ def get_secret_key():
         "key_base64": key_b64,
         "iv_base64": iv_b64,
         "auto_hide_seconds": 30,
-        "next_step": ReceiverState.EYE_ENROLLED.value
+        "next_step": ReceiverState.EYE_VERIFIED.value,
     })
 
 
-# ==========================================
-# STEP 4: Eye Scan Enrollment ("Train Mode")
-# ==========================================
-@receiver_bp.route('/api/receiver/eye-train-frame', methods=['POST'])
-def eye_train_frame():
-    """
-    Step 4: Trains biometric template over 15-20 frames.
-    Quality check validates sharpness and lighting.
-    """
-    try:
-        ReceiverStateMachine.require_step(ReceiverState.EYE_ENROLLED)
-    except StateMachineError as sme:
-        return jsonify({"success": False, "error": sme.message}), sme.status_code
-
-    data = request.get_json(silent=True) or {}
-    frame_b64 = data.get('frame')
-    if not frame_b64:
-        return jsonify({"success": False, "error": "No camera frame provided"}), 400
-
-    try:
-        img_bgr = decode_base64_image(frame_b64)
-        if img_bgr is None:
-            raise ValueError("Empty decoded image")
-    except Exception:
-        return jsonify({"success": False, "error": "Failed to decode camera frame"}), 400
-
-    try:
-        detection = eye_detector.detect_and_crop_eyes(img_bgr)
-    except QualityError as qe:
-        return jsonify({
-            "success": False,
-            "quality_error": True,
-            "message": str(qe)
-        }), 422
-    except Exception:
-        current_app.logger.exception("Biometric enrollment frame detection error")
-        return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
-    finally:
-        img_bgr = None
-        del img_bgr
-
-    embedding = BiometricFeatureExtractor.extract_embedding(detection["left_eye"], detection["right_eye"])
-
-    # Store frame embedding in session-scoped server buffer (never in client cookie)
-    transfer_id = ReceiverStateMachine.get_current_transfer_id()
-    buf_key = _get_tracker_key(transfer_id)
-    if buf_key not in enrollment_buffers:
-        enrollment_buffers[buf_key] = []
-    enrollment_buffers[buf_key].append(embedding)
-
-    count = len(enrollment_buffers[buf_key])
-    target = 20
-
-    return jsonify({
-        "success": True,
-        "captured": count,
-        "target": target,
-        "ear": round(detection["ear"], 3),
-        "message": f"Frame {count}/{target} captured with good quality!"
-    })
-
-
-@receiver_bp.route('/api/receiver/eye-enroll-complete', methods=['POST'])
-def eye_enroll_complete():
-    """
-    Finalizes Step 4 enrollment by computing centroid template,
-    encrypting it at rest (AES-GCM), and saving to database.
-    """
-    try:
-        ReceiverStateMachine.require_step(ReceiverState.EYE_ENROLLED)
-    except StateMachineError as sme:
-        return jsonify({"success": False, "error": sme.message}), sme.status_code
-
-    transfer_id = ReceiverStateMachine.get_current_transfer_id()
-    buf_key = _get_tracker_key(transfer_id)
-    embeddings = enrollment_buffers.get(buf_key) or enrollment_buffers.get(transfer_id, [])
-
-    if len(embeddings) < 15:
-        return jsonify({
-            "success": False,
-            "error": f"Insufficient frames for enrollment ({len(embeddings)}/15 required). Please continue scanning."
-        }), 400
-
-    final_centroid = BiometricMatcher.aggregate_enrollment(embeddings)
-    BiometricMatcher.save_enrolled_template(transfer_id, final_centroid, sample_count=len(embeddings))
-
-    # Clear memory buffer after successful template enrollment
-    enrollment_buffers.pop(buf_key, None)
-    enrollment_buffers.pop(transfer_id, None)
-
-    ReceiverStateMachine.transition_to(ReceiverState.EYE_ENROLLED, transfer_id)
-
-    # Initialize session-isolated liveness tracker for Step 5
-    tracker = get_liveness_tracker(buf_key)
-    tracker.reset(challenge_type="BLINK")
-
-    return jsonify({
-        "success": True,
-        "samples_enrolled": len(embeddings),
-        "message": "Biometric template enrolled and encrypted at rest!",
-        "next_step": ReceiverState.EYE_VERIFIED.value
-    })
-
-
-@receiver_bp.route('/api/receiver/eye-re-enroll', methods=['POST'])
-def eye_re_enroll():
-    """
-    Allows user to re-enroll eye biometric template if desired.
-    """
-    try:
-        ReceiverStateMachine.require_step(ReceiverState.EYE_ENROLLED)
-    except StateMachineError as sme:
-        return jsonify({"success": False, "error": sme.message}), sme.status_code
-
-    transfer_id = ReceiverStateMachine.get_current_transfer_id()
-    if transfer_id:
-        buf_key = _get_tracker_key(transfer_id)
-        enrollment_buffers[buf_key] = []
-        enrollment_buffers.pop(transfer_id, None)
-        liveness_trackers.pop(buf_key, None)
-    return jsonify({"success": True, "message": "Biometric buffer cleared. Ready for re-enrollment."})
-
-
-# ==========================================
-# STEP 5: Eye Scan Verification & Liveness
-# ==========================================
-@receiver_bp.route('/api/receiver/eye-verify-frame', methods=['POST'])
+# Step 4: Eye Verification ONLY (against logged-in receiver's enrolled template)
+@receiver_bp.route("/api/receiver/eye-verify-frame", methods=["POST"])
+@role_required("receiver")
 def eye_verify_frame():
-    """
-    Step 5: Requires EYE_ENROLLED.
-    Validates anti-spoofing liveness challenge (natural blink) and matches
-    live scan against stored encrypted biometric template.
-    """
+    gate = _ensure_receiver_enrolled_api()
+    if gate is not None:
+        return gate
+
+    uid = g.current_user.id
     try:
-        ReceiverStateMachine.require_step(ReceiverState.EYE_VERIFIED)
+        ReceiverStateMachine.require_step(ReceiverState.EYE_VERIFIED, user_id=uid)
     except StateMachineError as sme:
         return jsonify({"success": False, "error": sme.message}), sme.status_code
 
     transfer_id = ReceiverStateMachine.get_current_transfer_id()
     data = request.get_json(silent=True) or {}
-    frame_b64 = data.get('frame')
-
+    frame_b64 = data.get("frame")
     if not frame_b64:
         return jsonify({"success": False, "error": "No camera frame provided"}), 400
 
@@ -467,11 +707,7 @@ def eye_verify_frame():
     try:
         detection = eye_detector.detect_and_crop_eyes(img_bgr)
     except QualityError as qe:
-        return jsonify({
-            "success": False,
-            "quality_error": True,
-            "message": str(qe)
-        }), 422
+        return jsonify({"success": False, "quality_error": True, "message": str(qe)}), 422
     except Exception:
         current_app.logger.exception("Biometric verification frame detection error")
         return jsonify({"success": False, "error": "Eye detection failed on server."}), 500
@@ -479,11 +715,8 @@ def eye_verify_frame():
         img_bgr = None
         del img_bgr
 
-    # Liveness check (scoped per browser session + transfer)
-    tracker = get_liveness_tracker(_get_tracker_key(transfer_id))
+    tracker = get_liveness_tracker(f"{uid}:{transfer_id}")
     liveness_status = tracker.update(detection["ear"], detection["left_eye"])
-
-    # If liveness challenge is not yet passed, prompt user to blink
     if not liveness_status["liveness_passed"]:
         return jsonify({
             "success": False,
@@ -491,15 +724,21 @@ def eye_verify_frame():
             "ear": round(detection["ear"], 3),
             "state": liveness_status["state"],
             "prompt": liveness_status["prompt"],
-            "message": liveness_status["prompt"]
+            "message": liveness_status["prompt"],
         })
 
-    # Liveness passed! Perform biometric matching
     query_emb = BiometricFeatureExtractor.extract_embedding(detection["left_eye"], detection["right_eye"])
-    match_result = BiometricMatcher.verify_live_scan(transfer_id, query_emb)
+    match_result = BiometricMatcher.verify_live_scan(
+        user_id=uid,
+        query_embedding=query_emb,
+        transfer_id=transfer_id,
+    )
+
+    if match_result.get("unauthorized"):
+        return jsonify({"success": False, "error": match_result["message"]}), 403
 
     if match_result["match"]:
-        ReceiverStateMachine.transition_to(ReceiverState.EYE_VERIFIED, transfer_id)
+        ReceiverStateMachine.transition_to(ReceiverState.EYE_VERIFIED, user_id=uid, transfer_id=transfer_id)
         return jsonify({
             "success": True,
             "match": True,
@@ -507,86 +746,116 @@ def eye_verify_frame():
             "distance": match_result["distance"],
             "threshold": match_result["threshold"],
             "message": match_result["message"],
-            "next_step": ReceiverState.DATA_VIEW.value
+            "next_step": ReceiverState.DATA_VIEW.value,
         })
+
+    return jsonify({
+        "success": False,
+        "match": False,
+        "locked": match_result.get("locked", False),
+        "similarity": match_result.get("similarity", 0.0),
+        "distance": match_result.get("distance", 1.0),
+        "threshold": match_result.get("threshold", 0.90),
+        "attempts_left": match_result.get("attempts_left", 0),
+        "message": match_result["message"],
+    }), (423 if match_result.get("locked") else 401)
+
+
+def _decrypt_transfer_package(transfer: Transfer) -> tuple[str, str, int, bytes, float]:
+    key_b64 = session.get("unwrapped_key")
+    iv_b64 = session.get("unwrapped_iv")
+    cipher = session.get("unwrapped_cipher", transfer.cipher_type or "AES")
+
+    if not key_b64 or not iv_b64:
+        raise PermissionError("Session key unavailable")
+
+    with open(transfer.encrypted_file_path, "rb") as f:
+        encrypted_blob = f.read()
+
+    raw_key = base64.b64decode(key_b64.encode("utf-8"))
+    raw_iv = base64.b64decode(iv_b64.encode("utf-8"))
+
+    if cipher == "AES":
+        packaged_bytes, dec_time = AESCipher.decrypt(encrypted_blob, raw_key, raw_iv)
     else:
-        return jsonify({
-            "success": False,
-            "match": False,
-            "locked": match_result.get("locked", False),
-            "similarity": match_result.get("similarity", 0.0),
-            "distance": match_result.get("distance", 1.0),
-            "threshold": match_result.get("threshold", 0.90),
-            "attempts_left": match_result.get("attempts_left", 0),
-            "message": match_result["message"]
-        }), (423 if match_result.get("locked") else 401)
+        packaged_bytes, dec_time = BlowfishCipher.decrypt(encrypted_blob, raw_key, raw_iv)
+    del encrypted_blob
+
+    filename, mime_type, size, raw_bytes = unpack_file_payload(packaged_bytes)
+    return filename, mime_type, size, raw_bytes, dec_time
 
 
-# ==========================================
-# STEP 6: View Data & Excel Download
-# ==========================================
-@receiver_bp.route('/api/receiver/view-data', methods=['GET'])
+# Step 5: View decrypted metadata/preview & attachment download
+@receiver_bp.route("/api/receiver/view-data", methods=["GET"])
+@role_required("receiver")
 def view_data():
-    """
-    Step 6: Requires EYE_VERIFIED state.
-    Decrypts encrypted file in memory and returns tabular data for browser rendering.
-    """
+    gate = _ensure_receiver_enrolled_api()
+    if gate is not None:
+        return gate
+
+    uid = g.current_user.id
     try:
-        ReceiverStateMachine.require_step(ReceiverState.DATA_VIEW)
+        ReceiverStateMachine.require_step(ReceiverState.DATA_VIEW, user_id=uid)
     except StateMachineError as sme:
         return jsonify({"success": False, "error": sme.message}), sme.status_code
 
     transfer_id = ReceiverStateMachine.get_current_transfer_id()
-    key_b64 = session.get('unwrapped_key')
-    iv_b64 = session.get('unwrapped_iv')
-    cipher = session.get('unwrapped_cipher', 'AES')
-
-    if not key_b64 or not iv_b64:
-        return jsonify({"success": False, "error": "Session key unavailable"}), 403
-
     db = SessionLocal()
     try:
         transfer = db.query(Transfer).filter(Transfer.id == transfer_id).first()
         if not transfer or not os.path.exists(transfer.encrypted_file_path):
             return jsonify({"success": False, "error": "Encrypted file not found on server"}), 404
+        if transfer.recipient_id != uid:
+            return jsonify({"success": False, "error": "Forbidden"}), 403
 
-        with open(transfer.encrypted_file_path, 'rb') as f:
-            encrypted_blob = f.read()
+        filename, mime_type, size, raw_bytes, dec_time = _decrypt_transfer_package(transfer)
+        preview_mode = get_preview_mode(filename, mime_type)
 
-        raw_key = base64.b64decode(key_b64.encode('utf-8'))
-        raw_iv = base64.b64decode(iv_b64.encode('utf-8'))
+        # Mark transfer as opened for sender tracking
+        if transfer.status != "opened":
+            transfer.status = "opened"
+            transfer.opened_at = datetime.now(timezone.utc)
+            db.commit()
 
-        # Decrypt in memory
-        if cipher == 'AES':
-            decrypted_csv_bytes, dec_time = AESCipher.decrypt(encrypted_blob, raw_key, raw_iv)
-        else:
-            decrypted_csv_bytes, dec_time = BlowfishCipher.decrypt(encrypted_blob, raw_key, raw_iv)
-
-        # Parse CSV with pandas
-        csv_stream = io.StringIO(decrypted_csv_bytes.decode('utf-8', errors='replace'))
-        df = pd.read_csv(csv_stream)
-
-        # Transition state
-        ReceiverStateMachine.transition_to(ReceiverState.DATA_VIEW, transfer_id)
-
+        ReceiverStateMachine.transition_to(ReceiverState.DATA_VIEW, user_id=uid, transfer_id=transfer_id)
         log_audit(
             step="DATA_VIEW",
             status="SUCCESS",
-            details=f"Decrypted and displayed {len(df)} records from {transfer.original_filename} in browser",
+            details=f"Receiver #{uid} decrypted transfer {transfer_id} ({size} bytes, mode={preview_mode})",
             transfer_id=transfer_id,
-            ip_address=get_client_ip()
+            user_id=uid,
+            ip_address=get_client_ip(),
         )
 
-        return jsonify({
+        response_payload = {
             "success": True,
-            "filename": transfer.original_filename,
-            "cipher": cipher,
-            "columns": list(df.columns),
-            "rows": df.to_dict(orient="records"),
-            "total_rows": len(df),
+            "transfer_id": transfer_id,
+            "filename": filename,
+            "mime_type": mime_type,
+            "size_bytes": size,
+            "size_kb": round(size / 1024.0, 2),
+            "cipher": session.get("unwrapped_cipher", transfer.cipher_type),
             "dec_time_ms": round(dec_time, 2),
-            "download_excel_url": f"/download/decrypted-excel/{transfer_id}"
-        })
+            "preview_mode": preview_mode,
+            "download_url": f"/download/decrypted/{transfer_id}",
+        }
+
+        if preview_mode == "table":
+            df = pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl")
+            response_payload["columns"] = list(df.columns)
+            response_payload["rows"] = df.fillna("").to_dict(orient="records")
+            response_payload["total_rows"] = len(df)
+        elif preview_mode == "text":
+            text_sample = raw_bytes[:512 * 1024].decode("utf-8", errors="replace")
+            response_payload["text_content"] = text_sample
+            response_payload["text_truncated"] = len(raw_bytes) > 512 * 1024
+        elif preview_mode in ("image", "pdf"):
+            response_payload["preview_url"] = f"/receiver/preview/{transfer_id}"
+
+        del raw_bytes
+        return jsonify(response_payload)
+    except PermissionError as pe:
+        return jsonify({"success": False, "error": str(pe)}), 403
     except ValueError:
         return jsonify({"success": False, "error": "Ciphertext integrity verification failed (tampered or invalid data)."}), 500
     except Exception:
@@ -596,60 +865,93 @@ def view_data():
         db.close()
 
 
-@receiver_bp.route('/download/decrypted-excel/<transfer_id>', methods=['GET'])
-def download_decrypted_excel(transfer_id):
+@receiver_bp.route("/receiver/preview/<transfer_id>", methods=["GET"])
+@role_required("receiver")
+def preview_decrypted_file(transfer_id):
     """
-    Step 6 Download: Decrypts file in-memory and streams valid .xlsx Excel workbook.
+    Safe inline preview ONLY for raster images and PDFs. HTML and SVG are strictly blocked.
     """
+    uid = g.current_user.id
     try:
-        ReceiverStateMachine.require_step(ReceiverState.DATA_VIEW, transfer_id)
+        ReceiverStateMachine.require_step(ReceiverState.DATA_VIEW, user_id=uid, transfer_id=transfer_id)
     except StateMachineError as sme:
         return sme.message, sme.status_code
-
-    key_b64 = session.get('unwrapped_key')
-    iv_b64 = session.get('unwrapped_iv')
-    cipher = session.get('unwrapped_cipher', 'AES')
-
-    if not key_b64 or not iv_b64:
-        return "Session expired", 403
 
     db = SessionLocal()
     try:
         transfer = db.query(Transfer).filter(Transfer.id == transfer_id).first()
         if not transfer or not os.path.exists(transfer.encrypted_file_path):
             return "File not found", 404
+        if transfer.recipient_id != uid:
+            return "Forbidden", 403
 
-        with open(transfer.encrypted_file_path, 'rb') as f:
-            encrypted_blob = f.read()
+        filename, mime_type, _, raw_bytes, _ = _decrypt_transfer_package(transfer)
+        mode = get_preview_mode(filename, mime_type)
+        if mode not in ("image", "pdf"):
+            return "Inline preview disabled for this file type. Use attachment download.", 403
 
-        raw_key = base64.b64decode(key_b64.encode('utf-8'))
-        raw_iv = base64.b64decode(iv_b64.encode('utf-8'))
+        ext = os.path.splitext(filename.lower())[1]
+        safe_inline_mime = "application/pdf" if mode == "pdf" else INLINE_IMAGE_MIMES.get(ext, "application/octet-stream")
 
-        if cipher == 'AES':
-            decrypted_csv_bytes, _ = AESCipher.decrypt(encrypted_blob, raw_key, raw_iv)
-        else:
-            decrypted_csv_bytes, _ = BlowfishCipher.decrypt(encrypted_blob, raw_key, raw_iv)
+        resp = send_file(
+            io.BytesIO(raw_bytes),
+            as_attachment=False,
+            download_name=filename,
+            mimetype=safe_inline_mime,
+        )
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "no-store"
+        resp.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; object-src 'self'"
+        return resp
+    except PermissionError:
+        return "Session expired", 403
+    finally:
+        db.close()
 
-        csv_stream = io.StringIO(decrypted_csv_bytes.decode('utf-8', errors='replace'))
-        df = pd.read_csv(csv_stream)
 
-        excel_buffer = io.BytesIO()
-        df.to_excel(excel_buffer, index=False, engine='openpyxl')
-        excel_buffer.seek(0)
+@receiver_bp.route("/download/decrypted/<transfer_id>", methods=["GET"])
+@receiver_bp.route("/download/decrypted-excel/<transfer_id>", methods=["GET"])
+@role_required("receiver")
+def download_decrypted_file(transfer_id):
+    """
+    Decrypts stored ciphertext in memory, verifies HMAC-SHA256, and serves original
+    file bytes ALWAYS as attachment with X-Content-Type-Options: nosniff.
+    """
+    uid = g.current_user.id
+    try:
+        ReceiverStateMachine.require_step(ReceiverState.DATA_VIEW, user_id=uid, transfer_id=transfer_id)
+    except StateMachineError as sme:
+        return sme.message, sme.status_code
+
+    db = SessionLocal()
+    try:
+        transfer = db.query(Transfer).filter(Transfer.id == transfer_id).first()
+        if not transfer or not os.path.exists(transfer.encrypted_file_path):
+            return "File not found", 404
+        if transfer.recipient_id != uid:
+            return "Forbidden", 403
+
+        filename, mime_type, _, raw_bytes, _ = _decrypt_transfer_package(transfer)
 
         log_audit(
             step="DATA_DOWNLOAD",
             status="SUCCESS",
-            details=f"Downloaded decrypted Excel spreadsheet: {transfer.original_filename}",
+            details=f"Receiver #{uid} downloaded decrypted file for transfer {transfer_id}",
             transfer_id=transfer_id,
-            ip_address=get_client_ip()
+            user_id=uid,
+            ip_address=get_client_ip(),
         )
 
-        return send_file(
-            excel_buffer,
+        resp = send_file(
+            io.BytesIO(raw_bytes),
             as_attachment=True,
-            download_name=f"decrypted_{transfer.original_filename}",
-            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            download_name=filename,
+            mimetype=mime_type or "application/octet-stream",
         )
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+    except PermissionError:
+        return "Session expired", 403
     finally:
         db.close()

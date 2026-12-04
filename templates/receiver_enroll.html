@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+
+{% block title %}My Eye Profile | Biometric Enrollment{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div class="header-icon" aria-hidden="true">
+        <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+    </div>
+    <div>
+        <h1>My Eye Biometric Profile</h1>
+        <p>One-time periocular biometric enrollment with active blink liveness. Your encrypted centroid template (AES-256-GCM) unlocks transfers addressed to your account.</p>
+    </div>
+</div>
+
+<div id="enrollAlert" class="alert-box" role="alert" aria-live="assertive" style="display: none;"></div>
+
+<section class="card" aria-labelledby="profileStatusHeading" style="margin-bottom: var(--space-5);">
+    <div class="card-header">
+        <h2 id="profileStatusHeading">
+            <span>Enrollment Status</span>
+        </h2>
+        {% if template_info %}
+            <span class="badge badge-success" id="enrollStatusBadge">Enrolled ({{ template_info.sample_count }} frames)</span>
+        {% else %}
+            <span class="badge badge-warning" id="enrollStatusBadge">Not Enrolled</span>
+        {% endif %}
+    </div>
+
+    <div class="panel-body">
+        {% if template_info %}
+            <p class="text-muted">
+                Your biometric eye template is encrypted at rest and active (last updated <strong>{{ template_info.updated_at.strftime('%Y-%m-%d %H:%M UTC') }}</strong>).
+                You can go straight to <a href="/receiver/inbox">your Inbox</a> to open transfers.
+            </p>
+            <div class="security-notice" style="margin-top: var(--space-3);">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                <span><strong>Security Guard:</strong> Re-enrolling or deleting an existing eye template requires BOTH your login password AND a live eye-scan verification against your currently enrolled template.</span>
+            </div>
+
+            <div id="reauthGate" style="margin-top: var(--space-4);">
+                <form id="reauthPasswordForm" class="narrow-form" style="margin-bottom: var(--space-4);">
+                    <div class="form-group">
+                        <label for="reauthPasswordInput">Step A: Confirm Your Login Password</label>
+                        <input type="password" id="reauthPasswordInput" class="form-control" required placeholder="Enter account login password" autocomplete="current-password">
+                    </div>
+                    <button type="submit" class="btn btn-outline" id="authorizeChangeBtn">Verify Password to Unlock Change</button>
+                </form>
+
+                <div id="reauthVerifyBox" style="display: none;">
+                    <p><strong>Step B:</strong> Verify your existing eyes with a natural blink before replacing or deleting your template:</p>
+                    <div class="biometric-viewport-container" style="margin-top: var(--space-3);">
+                        <div class="camera-card">
+                            <video id="verifyExistingVideo" playsinline autoplay muted class="camera-stream"></video>
+                            <canvas id="verifyExistingCanvas" style="display: none;"></canvas>
+                            <div class="liveness-indicator" id="reauthLivenessPrompt" aria-live="polite">
+                                <strong>Blink Now:</strong> Confirm your currently enrolled eyes...
+                            </div>
+                        </div>
+                        <div class="enrollment-stats-card">
+                            <div class="feedback-card" id="reauthFeedback" aria-live="polite">
+                                <span>Ready to verify existing eye scan.</span>
+                            </div>
+                            <button type="button" class="btn btn-primary btn-block" id="startVerifyExistingBtn">Verify Existing Eyes</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="unlockedManageActions" style="display: none; gap: var(--space-3); flex-wrap: wrap; margin-top: var(--space-4);">
+                    <button type="button" class="btn btn-primary" id="startReEnrollModeBtn">Start Re-Enrollment</button>
+                    <button type="button" class="btn btn-danger" id="deleteTemplateBtn">Delete Eye Template</button>
+                </div>
+            </div>
+        {% else %}
+            <div class="security-notice info-notice">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                <span><strong>Enrollment Tips:</strong> Sit 40–60 cm from your webcam in even front lighting, avoid harsh screen/glasses glare, hold steady, and <strong>blink naturally once</strong> during the 20-frame scan.</span>
+            </div>
+        {% endif %}
+    </div>
+</section>
+
+<section class="card" id="enrollmentCaptureSection" aria-labelledby="captureHeading" {% if template_info %}style="display: none;"{% endif %}>
+    <div class="card-header">
+        <h2 id="captureHeading">
+            <span>Capture Eye Template ({{ target_frames }} Frames + Blink Liveness)</span>
+        </h2>
+        <span class="badge badge-primary" id="livenessEnrollBadge">Blink Check: Pending</span>
+    </div>
+
+    <div class="panel-body">
+        <div class="biometric-viewport-container">
+            <div class="camera-card">
+                <video id="enrollVideo" playsinline autoplay muted class="camera-stream"></video>
+                <canvas id="enrollCanvas" style="display: none;"></canvas>
+                <div class="eye-tracker-guides" aria-hidden="true">
+                    <div class="eye-box">Left Eye</div>
+                    <div class="eye-box">Right Eye</div>
+                </div>
+            </div>
+
+            <div class="enrollment-stats-card">
+                <h3>Enrollment Progress</h3>
+
+                <div class="ring-progress-wrap">
+                    <svg class="progress-ring" viewBox="0 0 64 64" aria-hidden="true">
+                        <circle class="progress-ring-bg" cx="32" cy="32" r="26"/>
+                        <circle class="progress-ring-fill" id="enrollProgressRing" cx="32" cy="32" r="26" stroke-dasharray="163.36" stroke-dashoffset="163.36"/>
+                    </svg>
+                    <div style="flex: 1;">
+                        <div class="progress-label" id="enrollProgressLabel" aria-live="polite">Captured 0 / {{ target_frames }} quality frames</div>
+                        <div class="progress-container">
+                            <div class="progress-bar" id="enrollProgressBar" style="width: 0%;">0%</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="feedback-card" id="enrollFeedback" aria-live="polite">
+                    <svg class="icon icon-sm text-primary" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                    <span>Click Start Eye Enrollment, keep eyes centered, and blink naturally once.</span>
+                </div>
+
+                <div class="quality-badges" aria-live="polite">
+                    <span class="badge badge-outline" id="sharpnessBadge">Sharpness: Ready</span>
+                    <span class="badge badge-outline" id="lightingBadge">Lighting: Ready</span>
+                </div>
+
+                <div class="enroll-actions">
+                    <button type="button" class="btn btn-primary btn-block" id="startEnrollCaptureBtn">Start Eye Enrollment</button>
+                    <button type="button" class="btn btn-outline btn-block" id="resetEnrollBufferBtn">Reset Capture Buffer</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    window.ENROLL_CONFIG = {
+        alreadyEnrolled: {{ 'true' if template_info else 'false' }},
+        targetFrames: {{ target_frames }}
+    };
+</script>
+<script src="{{ url_for('static', filename='js/receiver_enroll.js') }}"></script>
+{% endblock %}

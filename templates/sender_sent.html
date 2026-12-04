@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+
+{% block title %}Sent Files | Sender Tracking{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div class="header-icon" aria-hidden="true">
+        <svg class="icon icon-lg" viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+    </div>
+    <div>
+        <h1>My Sent Files</h1>
+        <p>Track delivery status for encrypted files you sent. For zero-trust confidentiality, senders cannot decrypt or inspect transferred payloads.</p>
+    </div>
+</div>
+
+<section class="card" aria-labelledby="sentHeading">
+    <div class="card-header">
+        <h2 id="sentHeading">
+            <span>Sent Transfers ({{ transfers|length }})</span>
+        </h2>
+        <a href="/sender" class="btn btn-primary btn-sm">Send Another File</a>
+    </div>
+
+    <div class="panel-body">
+        <div class="table-container" tabindex="0" role="region" aria-label="Sent transfers status table">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Transfer ID</th>
+                        <th>Recipient</th>
+                        <th>Cipher</th>
+                        <th>Size</th>
+                        <th>Status</th>
+                        <th>Sent At (UTC)</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% if transfers %}
+                        {% for t in transfers %}
+                        <tr>
+                            <td><code>{{ t.id }}</code></td>
+                            <td>
+                                <strong>{{ t.recipient_username }}</strong><br>
+                                <small class="text-muted">{{ t.recipient_email }}</small>
+                            </td>
+                            <td><span class="badge {% if t.cipher_type == 'AES' %}badge-success{% else %}badge-warning{% endif %}">{{ t.cipher_type }}</span></td>
+                            <td class="mono">{{ "%.2f"|format(t.size_kb) }} KB</td>
+                            <td>
+                                {% if t.status == 'opened' %}
+                                    <span class="badge badge-success">
+                                        Opened by receiver{% if t.opened_at %} at {{ t.opened_at.strftime('%Y-%m-%d %H:%M UTC') }}{% endif %}
+                                    </span>
+                                {% elif t.status == 'locked' %}
+                                    <span class="badge badge-danger">Locked</span>
+                                {% else %}
+                                    <span class="badge badge-info">Sent (Pending Open)</span>
+                                {% endif %}
+                            </td>
+                            <td class="mono"><small>{{ t.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</small></td>
+                            <td>
+                                <div style="display: flex; gap: var(--space-2); flex-wrap: wrap;">
+                                    <a href="/download/qr/{{ t.id }}" download="QR_{{ t.id }}.png" class="btn btn-sm btn-outline">QR PNG</a>
+                                    <a href="/download/encrypted/{{ t.id }}" class="btn btn-sm btn-outline">.enc</a>
+                                </div>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    {% else %}
+                        <tr>
+                            <td colspan="7" class="text-center text-muted">No transfers sent yet. Go to <a href="/sender">Send File</a> to encrypt and share a file.</td>
+                        </tr>
+                    {% endif %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</section>
+{% endblock %}

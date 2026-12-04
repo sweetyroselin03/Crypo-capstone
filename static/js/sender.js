@@ -2,7 +2,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const senderForm = document.getElementById('senderForm');
     const senderLayout = document.getElementById('senderLayout');
     const senderAlert = document.getElementById('senderAlert');
-    const excelFile = document.getElementById('excelFile');
+    const receiverSearchInput = document.getElementById('receiverSearchInput');
+    const recipientSelect = document.getElementById('recipientSelect');
+    const uploadFile = document.getElementById('uploadFile');
     const fileLabel = document.getElementById('fileLabel');
     const dropArea = document.getElementById('dropArea');
     const loadSampleBtn = document.getElementById('loadSampleBtn');
@@ -20,7 +22,6 @@ document.addEventListener('DOMContentLoaded', () => {
     const resThroughput = document.getElementById('resThroughput');
     const downloadQrLink = document.getElementById('downloadQrLink');
     const downloadEncLink = document.getElementById('downloadEncLink');
-    const proceedReceiverBtn = document.getElementById('proceedReceiverBtn');
     const cipherBadge = document.getElementById('cipherBadge');
 
     const ICONS = {
@@ -83,7 +84,47 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    // Password visibility toggle
+    // Live search of eye-enrolled receivers
+    let searchTimer = null;
+    if (receiverSearchInput && recipientSelect) {
+        receiverSearchInput.addEventListener('input', () => {
+            clearTimeout(searchTimer);
+            searchTimer = setTimeout(async () => {
+                const q = encodeURIComponent(receiverSearchInput.value.trim());
+                try {
+                    const res = await fetch(`/api/sender/receivers?q=${q}`);
+                    const data = await window.parseJsonResponse(res);
+                    if (!data.success) return;
+                    const prevVal = recipientSelect.value;
+                    recipientSelect.innerHTML = '';
+                    if (data.receivers.length === 0) {
+                        const opt = document.createElement('option');
+                        opt.value = '';
+                        opt.textContent = 'No matching enrolled receivers found';
+                        recipientSelect.appendChild(opt);
+                    } else {
+                        const placeholder = document.createElement('option');
+                        placeholder.value = '';
+                        placeholder.textContent = '-- Choose an enrolled receiver --';
+                        recipientSelect.appendChild(placeholder);
+                        data.receivers.forEach(r => {
+                            const opt = document.createElement('option');
+                            opt.value = String(r.id);
+                            opt.textContent = `${r.username} (${r.email})`;
+                            if (String(r.id) === prevVal) opt.selected = true;
+                            recipientSelect.appendChild(opt);
+                        });
+                        if (data.receivers.length === 1 && !recipientSelect.value) {
+                            recipientSelect.value = String(data.receivers[0].id);
+                        }
+                    }
+                } catch (err) {
+                    // Preserve existing options silently on transient search error
+                }
+            }, 200);
+        });
+    }
+
     togglePwdBtn.addEventListener('click', () => {
         const isHidden = transferPassword.type === 'password';
         transferPassword.type = isHidden ? 'text' : 'password';
@@ -96,7 +137,6 @@ document.addEventListener('DOMContentLoaded', () => {
         updatePasswordStrength(transferPassword.value);
     });
 
-    // Cipher radio selection highlight
     const radioCards = document.querySelectorAll('.radio-card');
     radioCards.forEach(card => {
         const radio = card.querySelector('input[type="radio"]');
@@ -108,15 +148,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
-    // File selection label update
-    excelFile.addEventListener('change', () => {
+    uploadFile.addEventListener('change', () => {
         hideSenderAlert();
-        if (excelFile.files.length > 0) {
-            setSelectedFileText(excelFile.files[0]);
+        if (uploadFile.files.length > 0) {
+            setSelectedFileText(uploadFile.files[0]);
         }
     });
 
-    // Drag and drop handlers
     ['dragenter', 'dragover'].forEach(eventName => {
         dropArea.addEventListener(eventName, (e) => {
             e.preventDefault();
@@ -136,13 +174,12 @@ document.addEventListener('DOMContentLoaded', () => {
     dropArea.addEventListener('drop', (e) => {
         const dt = e.dataTransfer;
         if (dt && dt.files.length > 0) {
-            excelFile.files = dt.files;
+            uploadFile.files = dt.files;
             setSelectedFileText(dt.files[0]);
             hideSenderAlert();
         }
     });
 
-    // Quick load sample dataset
     loadSampleBtn.addEventListener('click', async () => {
         hideSenderAlert();
         try {
@@ -158,7 +195,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             const dataTransfer = new DataTransfer();
             dataTransfer.items.add(file);
-            excelFile.files = dataTransfer.files;
+            uploadFile.files = dataTransfer.files;
 
             setSelectedFileText(file);
             transferPassword.value = 'CapstoneSecret#2026';
@@ -175,13 +212,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
-    // Form Submission
     senderForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         hideSenderAlert();
 
-        if (!excelFile.files.length) {
-            showSenderAlert('Please select an Excel (.xlsx) file first.', 'danger');
+        if (!recipientSelect.value) {
+            showSenderAlert('Please select an eye-enrolled receiver first.', 'danger');
+            return;
+        }
+        if (!uploadFile.files.length) {
+            showSenderAlert('Please select a file to encrypt.', 'danger');
             return;
         }
 
@@ -193,6 +233,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const response = await fetch('/sender/upload', {
                 method: 'POST',
+                headers: window.csrfHeaders(),
                 body: formData
             });
 
@@ -201,12 +242,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!data.success) {
                 showSenderAlert(`Encryption failed: ${data.error}`, 'danger');
                 return;
-            }
-
-            try {
-                sessionStorage.setItem('last_qr_payload', data.qr_payload);
-            } catch (storageErr) {
-                // Ignore sessionStorage restriction
             }
 
             resTransferId.textContent = data.transfer_id;
@@ -220,22 +255,18 @@ document.addEventListener('DOMContentLoaded', () => {
             downloadQrLink.download = `QR_${data.transfer_id}.png`;
 
             downloadEncLink.href = data.encrypted_file_url;
-            downloadEncLink.download = `${data.filename}.enc`;
+            downloadEncLink.download = `${data.transfer_id}.enc`;
 
             resultCard.style.display = 'block';
             if (senderLayout) senderLayout.classList.add('has-result');
-            showSenderAlert('File encrypted and wrapped QR package generated.', 'success');
-            if (window.showToast) window.showToast(`Transfer ${data.transfer_id} ready.`, 'success');
+            showSenderAlert('File encrypted and delivered to the receiver inbox.', 'success');
+            if (window.showToast) window.showToast(`Transfer ${data.transfer_id} sent.`, 'success');
             resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         } catch (err) {
             showSenderAlert(`Network or Server error: ${err.message}`, 'danger');
         } finally {
             encryptBtn.disabled = false;
-            encryptBtn.innerHTML = ICONS.lock + '<span>Encrypt File &amp; Generate Wrapped QR</span>';
+            encryptBtn.innerHTML = ICONS.lock + '<span>Encrypt File &amp; Send to Receiver</span>';
         }
-    });
-
-    proceedReceiverBtn.addEventListener('click', () => {
-        window.location.href = '/receiver';
     });
 });

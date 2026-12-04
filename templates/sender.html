@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Sender Portal | Encrypt &amp; Generate QR{% endblock %}
+{% block title %}Send Encrypted File | Sender Portal{% endblock %}
 
 {% block content %}
 <div class="page-header">
@@ -8,8 +8,8 @@
         <svg class="icon icon-lg" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
     </div>
     <div>
-        <h1>Sender Portal</h1>
-        <p>Encrypt confidential Excel spreadsheets using AES-128-CBC or Blowfish-CBC, wrap cryptographic keys under a passphrase, and generate a secure QR package.</p>
+        <h1>Send Encrypted File</h1>
+        <p>Address any file type to an enrolled receiver, encrypt with AES-128-CBC or Blowfish-CBC + HMAC-SHA256, and generate a recipient-bound QR key package.</p>
     </div>
 </div>
 
@@ -20,26 +20,46 @@
         <div class="card-header">
             <h2 id="senderFormHeading">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-                <span>File Encryption &amp; Key Wrap</span>
+                <span>Encrypt &amp; Address Transfer</span>
             </h2>
-            <span class="badge badge-info">.xlsx Only &bull; Max 10 MB</span>
+            <span class="badge badge-info">Any File Type &bull; Max {{ max_upload_mb }} MB</span>
         </div>
 
         <div class="panel-body">
             <form id="senderForm" enctype="multipart/form-data">
                 <div class="form-group">
-                    <label for="excelFile">
+                    <label for="receiverSearchInput">
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                        <span>1. Select Enrolled Receiver</span>
+                    </label>
+                    <input type="search" id="receiverSearchInput" class="form-control" placeholder="Search enrolled receivers by username or email..." style="margin-bottom: var(--space-2);">
+                    <label for="recipientSelect" class="sr-only">Choose Enrolled Receiver</label>
+                    <select id="recipientSelect" name="recipient_id" class="form-control" required>
+                        {% if initial_receivers %}
+                            <option value="">-- Choose an enrolled receiver --</option>
+                            {% for rec in initial_receivers %}
+                                <option value="{{ rec.id }}">{{ rec.username }} ({{ rec.email }})</option>
+                            {% endfor %}
+                        {% else %}
+                            <option value="">No eye-enrolled receivers available yet</option>
+                        {% endif %}
+                    </select>
+                    <small id="receiverHelpText" class="form-help">Only receiver accounts that have completed one-time biometric eye enrollment appear here.</small>
+                </div>
+
+                <div class="form-group">
+                    <label for="uploadFile">
                         <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-                        <span>Select Excel Workbook (.xlsx)</span>
+                        <span>2. Select File to Encrypt (Any Type)</span>
                     </label>
                     <div class="file-drop-area" id="dropArea">
                         <svg class="icon icon-xl drop-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                        <p class="drop-text" id="fileLabel">Drag &amp; drop your Excel contract here, or <span class="highlight">browse files</span></p>
-                        <input type="file" id="excelFile" name="file" accept=".xlsx" required class="file-input" aria-describedby="fileDropHint">
+                        <p class="drop-text" id="fileLabel">Drag &amp; drop any file (PDF, PNG, DOCX, ZIP, XLSX, etc.), or <span class="highlight">browse files</span></p>
+                        <input type="file" id="uploadFile" name="file" required class="file-input" aria-describedby="fileDropHint">
                     </div>
-                    <small id="fileDropHint" class="form-help">Workbook sheets are converted to UTF-8 CSV bytes prior to symmetric encryption.</small>
+                    <small id="fileDropHint" class="form-help">Raw bytes plus sanitized metadata (filename, MIME, size) are encrypted together inside the authenticated package (max {{ max_upload_mb }} MB).</small>
                     <div class="sample-loader">
-                        <span>Quick Demo:</span>
+                        <span>Quick Sample:</span>
                         <button type="button" class="btn btn-sm btn-outline" id="loadSampleBtn">
                             <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
                             <span>Load Sample Contract (.xlsx)</span>
@@ -50,14 +70,14 @@
                 <fieldset class="form-group" style="border: none;">
                     <legend class="field-label">
                         <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>
-                        <span>Symmetric Encryption Cipher</span>
+                        <span>3. Symmetric Encryption Cipher</span>
                     </legend>
                     <div class="cipher-selector" role="radiogroup" aria-label="Encryption Cipher">
                         <label class="radio-card selected" id="labelAes">
                             <input type="radio" name="cipher_type" value="AES" checked>
                             <span class="radio-content">
                                 <span class="radio-title">AES-128-CBC</span>
-                                <span class="radio-desc">16-byte key, 16-byte IV, HMAC-SHA256 (NIST Standard)</span>
+                                <span class="radio-desc">16-byte key, 16-byte IV, HMAC-SHA256</span>
                             </span>
                         </label>
 
@@ -65,7 +85,7 @@
                             <input type="radio" name="cipher_type" value="BLOWFISH">
                             <span class="radio-content">
                                 <span class="radio-title">Blowfish-CBC</span>
-                                <span class="radio-desc">8-byte key, 8-byte IV, HMAC-SHA256 (Benchmark Cipher)</span>
+                                <span class="radio-desc">8-byte key, 8-byte IV, HMAC-SHA256</span>
                             </span>
                         </label>
                     </div>
@@ -74,10 +94,10 @@
                 <div class="form-group">
                     <label for="transferPassword">
                         <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
-                        <span>Transfer Passphrase</span>
+                        <span>4. Transfer Passphrase (Share Out-of-Band)</span>
                     </label>
                     <div class="input-with-icon">
-                        <input type="password" id="transferPassword" name="password" placeholder="Enter a strong password (min 6 chars)" required minlength="6" class="form-control" autocomplete="new-password" aria-describedby="pwdHelp pwdStrengthLabel">
+                        <input type="password" id="transferPassword" name="password" placeholder="Enter transfer password (min 6 chars)" required minlength="6" class="form-control" autocomplete="new-password" aria-describedby="pwdHelp pwdStrengthLabel">
                         <button type="button" class="btn-eye-toggle" id="togglePwdBtn" aria-label="Show password" aria-pressed="false">
                             <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                         </button>
@@ -88,12 +108,12 @@
                         </div>
                         <span class="strength-label" id="pwdStrengthLabel">Password strength: enter at least 6 characters</span>
                     </div>
-                    <small id="pwdHelp" class="form-help">Keys are wrapped with AES-256-GCM using PBKDF2-HMAC-SHA256 (200,000 iterations).</small>
+                    <small id="pwdHelp" class="form-help">Keys are wrapped with AES-256-GCM using PBKDF2-HMAC-SHA256 (200,000 iterations) and bound to the selected recipient.</small>
                 </div>
 
                 <button type="submit" class="btn btn-primary btn-block btn-large" id="encryptBtn">
                     <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                    <span>Encrypt File &amp; Generate Wrapped QR</span>
+                    <span>Encrypt File &amp; Send to Receiver</span>
                 </button>
             </form>
         </div>
@@ -103,7 +123,7 @@
         <div class="card-header">
             <h2 id="resultHeading">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zm4 0h3v3h-3zm-4 4h3v3h-3zm4 4h3"/></svg>
-                <span>Secure Key Exchange Package</span>
+                <span>Recipient-Bound Key Package Ready</span>
             </h2>
             <span class="badge badge-success" id="cipherBadge">AES-128-CBC</span>
         </div>
@@ -122,7 +142,7 @@
 
             <div class="metrics-grid">
                 <div class="metric-box">
-                    <span class="metric-label">CSV Size</span>
+                    <span class="metric-label">Payload Size</span>
                     <span class="metric-val" id="resSize">-- KB</span>
                 </div>
                 <div class="metric-box">
@@ -135,15 +155,18 @@
                 </div>
             </div>
 
+            <div class="security-notice info-notice" style="margin-bottom: var(--space-4);">
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                <span>This transfer is queued in your recipient's inbox. As a Sender, only status updates are visible to you — never decrypted content.</span>
+            </div>
+
             <div class="action-buttons">
                 <a id="downloadEncLink" href="" class="btn btn-secondary btn-block">
-                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                    <span>Download Encrypted File (.enc)</span>
+                    <span>Download Ciphertext (.enc)</span>
                 </a>
-                <button type="button" class="btn btn-primary btn-block" id="proceedReceiverBtn">
-                    <span>Proceed to Receiver Flow</span>
-                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
-                </button>
+                <a href="/sender/sent" class="btn btn-primary btn-block" id="viewSentListLink">
+                    <span>Track Status in Sent Files</span>
+                </a>
             </div>
         </div>
     </section>
