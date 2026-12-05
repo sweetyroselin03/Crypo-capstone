@@ -2,12 +2,13 @@ import os
 import mimetypes
 import secrets
 import warnings
+from datetime import timedelta
 
 mimetypes.add_type("application/wasm", ".wasm")
 mimetypes.add_type("application/javascript", ".mjs")
 from flask import Flask, render_template, jsonify, request, g
 from werkzeug.middleware.proxy_fix import ProxyFix
-from database import init_db, get_encrypted_dir, get_qrcodes_dir, log_audit, get_client_ip
+from database import init_db, get_data_dir, get_encrypted_dir, get_qrcodes_dir, log_audit, get_client_ip
 from auth import get_csrf_token, validate_csrf, load_current_user
 from routes.auth_routes import auth_bp
 from routes.sender import sender_bp
@@ -30,12 +31,27 @@ def _resolve_secret_key() -> str:
         raise RuntimeError(
             "SECRET_KEY environment variable is required in production."
         )
+    key_path = os.path.join(get_data_dir(), ".dev_secret_key")
+    if os.path.exists(key_path):
+        try:
+            with open(key_path, "r", encoding="utf-8") as f:
+                existing = f.read().strip()
+            if len(existing) >= 32:
+                return existing
+        except OSError:
+            pass
+    generated = secrets.token_hex(32)
+    try:
+        with open(key_path, "w", encoding="utf-8") as f:
+            f.write(generated)
+    except OSError:
+        pass
     warnings.warn(
-        "SECRET_KEY is not set; using an ephemeral random key for local development.",
+        "SECRET_KEY is not set; using persisted local development key in data/.dev_secret_key.",
         RuntimeWarning,
         stacklevel=2,
     )
-    return secrets.token_hex(32)
+    return generated
 
 
 def _get_max_upload_mb() -> int:
@@ -74,6 +90,12 @@ app.config["SESSION_COOKIE_SECURE"] = os.getenv(
     "SESSION_COOKIE_SECURE",
     "1" if _is_production() else "0",
 ) == "1"
+try:
+    _session_days = max(1, int(os.getenv("SESSION_LIFETIME_DAYS", "30")))
+except ValueError:
+    _session_days = 30
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=_session_days)
+app.config["SESSION_REFRESH_EACH_REQUEST"] = True
 app.config["CSRF_ENABLED"] = True
 
 # Initialize storage directories and Database (plus optional DEMO_MODE seed)

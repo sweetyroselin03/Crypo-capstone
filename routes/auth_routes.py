@@ -63,7 +63,7 @@ def register_page():
             db.commit()
             db.refresh(user)
 
-            login_user_session(user)
+            login_user_session(user, remember=True)
             log_audit(
                 step="AUTH_REGISTER",
                 status="SUCCESS",
@@ -126,7 +126,11 @@ def login_page():
                 return render_template("login.html", demo_accounts=demo_accounts), 401
 
             clear_login_failures(identifier)
-            login_user_session(user)
+            if request.form.get("remember_me_present") == "1":
+                remember = request.form.get("remember_me") in ("1", "on", "true", "yes")
+            else:
+                remember = True
+            login_user_session(user, remember=remember)
 
             is_enrolled = False
             if user.role == "receiver":

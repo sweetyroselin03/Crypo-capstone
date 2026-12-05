@@ -41,12 +41,13 @@ def validate_csrf() -> bool:
     return hmac.compare_digest(str(expected), str(provided))
 
 
-def login_user_session(user: User) -> None:
+def login_user_session(user: User, remember: bool = True) -> None:
     """
     Clears pre-authentication session keys to prevent session fixation,
-    then populates authenticated identity and fresh CSRF token.
+    then populates authenticated identity, persistent session flag, and fresh CSRF token.
     """
     session.clear()
+    session.permanent = bool(remember)
     session["user_id"] = user.id
     session["username"] = user.username
     session["email"] = user.email

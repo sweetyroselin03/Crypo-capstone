@@ -581,6 +581,54 @@ class TestRoutesAndSecurityExtended(unittest.TestCase):
         self.assertTrue(js2["qr_already_scanned"])
         self.assertIn("contact the sender", js2["error"].lower())
 
+    def test_persistent_login_session_and_dev_secret_key(self):
+        with patch.dict("os.environ", {"RENDER": "", "FLASK_ENV": "development", "SECRET_KEY": ""}, clear=False):
+            k1 = _resolve_secret_key()
+            k2 = _resolve_secret_key()
+            self.assertEqual(k1, k2)
+            self.assertGreaterEqual(len(k1), 64)
+
+        client = app.test_client()
+        self._register_or_login(client, "ext_persist_user", "sender")
+        csrf = get_csrf(client, "/")
+        client.post("/logout", data={"csrf_token": csrf}, follow_redirects=False)
+
+        # Login with remember_me checked -> persistent session (Max-Age / Expires set on session cookie)
+        csrf2 = get_csrf(client, "/login")
+        r_perm = client.post(
+            "/login",
+            data={
+                "csrf_token": csrf2,
+                "identifier": "ext_persist_user",
+                "password": "AccountPass#2026",
+                "remember_me_present": "1",
+                "remember_me": "1",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_perm.status_code, 302)
+        set_cookie = "\n".join(r_perm.headers.getlist("Set-Cookie"))
+        self.assertIn("Expires=", set_cookie)
+        with client.session_transaction() as sess:
+            self.assertTrue(sess.permanent)
+
+        # Login with remember_me unchecked -> non-persistent session
+        client2 = app.test_client()
+        csrf3 = get_csrf(client2, "/login")
+        r_sess = client2.post(
+            "/login",
+            data={
+                "csrf_token": csrf3,
+                "identifier": "ext_persist_user",
+                "password": "AccountPass#2026",
+                "remember_me_present": "1",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_sess.status_code, 302)
+        with client2.session_transaction() as sess:
+            self.assertFalse(sess.permanent)
+
 
 if __name__ == "__main__":
     unittest.main()
